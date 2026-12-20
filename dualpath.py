@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='2.0.0'
+VERSION='2.1.0'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -364,7 +364,7 @@ def setup():
         if dst in ('default','0.0.0.0/0'): continue
         for block in (10,20,30):
             require(not ip.ip_network(f'10.231.{block}.0/30').overlaps(ip.ip_network(dst,strict=False)),'Existing route overlaps '+dst)
-    require(not re.search(r'\breqid 24731\b',run('ip','xfrm','state','list','nokeys')),'XFRM reqid conflict')
+    wait_for_xfrm()
     require(not any('dualpath4' in ipt(t,'-S') for t in ('filter','mangle','nat')),'Stale rules')
     require(not run('ss','-H','-lun','sport','=',':51871'),'UDP 51871 already in use')
     changing=iran and text(FWD)!='1'
@@ -406,7 +406,7 @@ def down():
     for d in DEV.values():
         if Path('/sys/class/net',d).exists(): run('ip','link','del',d)
     run('ip','addr','del',addr('outer')+'/32','dev','lo',check=False)
-    run('swanctl','--terminate','--ike','dualpath','--timeout','3',check=False)
+    run('swanctl','--terminate','--ike','dualpath','--force','--timeout','5',check=False)
     if (RUN/'forward').exists():
         run('sysctl','-qw','net.ipv4.ip_forward=0')
         (RUN/'forward').unlink()
@@ -597,7 +597,7 @@ def install(batch=None):
     compile(source,str(BIN),'exec')
     BIN.parent.mkdir(parents=True,exist_ok=True)
     put(BIN,source,0o755)
-    put(UNIT/BASE,MAIN_UNIT,0o644)
+    put(UNIT/BASE,MAIN_UNIT.replace('[Unit]','[Unit]\nWants=dualpath-monitor.service') if iran else MAIN_UNIT,0o644)
     put(UNIT/MON,MON_UNIT,0o644)
     service('daemon-reload')
     if iran and text(FWD)!='1' and not (RUN/'forward').exists():
@@ -644,7 +644,74 @@ def stop():
     if (RUN/'owned').exists(): run(str(BIN),'down',timeout=130)
     print('Stopped. Configuration kept.')
 
+def wait_for_xfrm():
+    for i in range(13):
+        if not re.search(r'\breqid 24731\b',run('ip','xfrm','state','list','nokeys')):
+            return
+        if i<12: time.sleep(1)
+    raise RuntimeError('XFRM reqid 24731 still in use. No states were flushed.')
+
+def replace_forward(before,after):
+    def subset(policy):
+        return [v for t,ch,v in policy if t=='filter' and ch=='FORWARD' and '--ctorigdstport' in v]
+    old,new=subset(before),subset(after)
+    require(old and new,'Missing forwarding rules')
+    lines=['*filter']
+    lines+=['-D FORWARD '+' '.join(v) for v in old if v not in new]
+    lines+=['-I FORWARD 1 '+' '.join(v) for v in new if v not in old]
+    if len(lines)==1: return
+    data='\n'.join(lines+['COMMIT',''])
+    for opts in (['--test'],[]):
+        run('iptables-restore','-w','5','--noflush',*opts,data=data)
+
+def change_clients(single=False):
+    require(iran,'Client rules are managed on Iran')
+    old=ports()
+    items=specs(old)
+    if single:
+        print(', '.join(items))
+        pick=input('Choose one protocol/port: ').strip().lower()
+        require(pick in items,'Unknown port')
+        items=[pick]
+    keep=[r for r in old if f'{r[0]}/{r[1]}' not in items]
+    new=sorted(set(keep+make_rows(items,get_sources())))
+    if new==old: print('No changes.'); return
+    print(format_rows(new))
+    if not yes('Replace client access for '+', '.join(items)+'?'): return
+    backup()
+    if not active(BASE):
+        put(D/'ports',format_rows(new))
+        return
+    require(json.loads(text(RUN/'rows'))==[list(r) for r in old],'Saved and active ports differ')
+    before=json.loads(text(RUN/'owned'))
+    after=[list(x) for x in rules(new)]
+    require([x for x in before if '--ctorigdstport' in x[2]]==[list(x) for x in rules(old) if '--ctorigdstport' in x[2]],'Unexpected firewall state')
+    after.extend(x for x in before if x[1]=='FORWARD' and x[2][-2:]==['-j','DROP'] and len(x[2])==6)
+    service('stop',MON)
+    changed=False
+    try:
+        route=text(RUN/'active')
+        require(route in ('off','wg','gre'),'Unknown route')
+        replace_forward(before,after)
+        changed=True
+        select(route,new)
+        put(RUN/'owned',json.dumps(after))
+        put(RUN/'rows',json.dumps(new))
+        put(D/'ports',format_rows(new))
+    except BaseException:
+        if changed:
+            replace_forward(after,before)
+            select(route,old)
+            put(RUN/'owned',json.dumps(before))
+            put(RUN/'rows',json.dumps(old))
+            put(D/'ports',format_rows(old))
+        raise
+    finally:
+        service('start',MON)
+    print('Updated. Reconnect the client. Tunnel interfaces preserved.')
+
 def edit(acl=False):
+    if acl: return change_clients()
     rows=ports()
     if acl:
         require(iran,'Client IP rules are managed on Iran')
@@ -731,7 +798,7 @@ def apply_update():
     apparmor()
     exclusive()
     put(BIN,Path(__file__).read_text(),0o755)
-    put(UNIT/BASE,MAIN_UNIT,0o644)
+    put(UNIT/BASE,MAIN_UNIT.replace('[Unit]','[Unit]\nWants=dualpath-monitor.service') if iran else MAIN_UNIT,0o644)
     put(UNIT/MON,MON_UNIT,0o644)
     service('daemon-reload')
 
@@ -791,35 +858,100 @@ def launch():
 def view_log():
     print(run('journalctl','-u',BASE,'-u',MON,'-n','25','--no-pager',check=False))
 
-def menu():
+def color(value,shade=36):
+    if sys.stdout.isatty() and os.getenv('TERM')!='dumb' and 'NO_COLOR' not in os.environ:
+        return f'\033[{shade}m{value}\033[0m'
+    return value
+
+def screen(title):
+    width=min(42,max(22,shutil.get_terminal_size().columns-1))
+    if sys.stdout.isatty() and os.getenv('TERM')!='dumb': print('\033[2J\033[H',end='')
+    print(color('='*width))
+    print(color(title.center(width), '1;37'))
+    print(color('='*width))
+
+def home():
+    screen('DualPath Manager  v'+VERSION)
+    state=run('systemctl','is-active',BASE,check=False) or 'unknown'
+    auto=run('systemctl','is-enabled',BASE,check=False)=='enabled'
+    print(' Role       '+color('Iran' if iran else 'Outside'))
+    print(' Peer       '+c['REMOTE_IP'])
+    print(' Service    '+color(state,32 if state=='active' else 33))
+    print(' Autostart  '+('on' if auto else 'off'))
+    if iran:
+        paths={'wg':'WireGuard','gre':'GRE / IPsec','off':'Off','auto':'Auto'}
+        print(' Mode       '+paths.get(text(D/'mode'),'-'))
+        route=paths.get(text(RUN/'active'),'-') if state=='active' else '-'
+        print(' New flows  '+color(route))
+        if not active(MON): print(color(' Monitor stopped',33))
+
+def show_ports():
+    for proto,p,src in ports():
+        print(f' {proto.upper():3}  {p:5}  '+(src if iran else 'from tunnel'))
+
+def confirmed(fn):
+    if yes('Interrupt active connections?'): fn()
+
+def page(title,items,main_page=False):
     while True:
-        role='IRAN  /  ENTRY' if iran else 'EXIT  /  OUTSIDE'
-        print('\n  DualPath',VERSION,' | ',role,' | ',run('systemctl','is-active',BASE,check=False))
-        print('  Peer:',c['REMOTE_IP'],' | Application ports:', ', '.join('/'.join(x.split()[:2]) for x in text(D/'ports').splitlines()))
-        print('  1  Status and boot state      2  Start')
-        print('  3  Stop                       4  Restart')
-        print('  5  Test both paths            6  Application ports')
-        print('  7  Enable at boot             8  Disable at boot')
-        print('  9  Backup                     l  Recent logs')
-        print('  u  Update from GitHub         0  Exit')
-        if iran:
-            print('  Client routing | mode:',text(D/'mode'),' | current:',text(RUN/'active') or '-')
-            print('  a  Auto    w  WireGuard    g  GRE/IPsec    o  No new flows')
-            print('  i  Change allowed client IPs')
-        else:
-            print('  Forwarding decisions are managed on the Iran server.')
-            if not SW.exists(): print('  f  Finish pairing             c  Show public code')
-        val=input('  Choose > ').lower().strip()
-        if val=='0': return
+        if main_page: home()
+        else: screen(title)
+        print()
+        for n,(label,_) in enumerate(items,1):
+            print(' '+color(str(n)+')')+' '+label)
+        print('\n '+color('0)')+(' Exit' if main_page else ' Back'))
+        choice=input('\n Select > ').strip()
+        if choice=='0': return
+        if not choice.isdecimal() or len(choice)>2 or not 1<=int(choice)<=len(items): continue
+        label,action=items[int(choice)-1]
         try:
-            controls={'1':status,'2':start,'3':stop,'4':lambda:start(True),'5':diagnose,'6':edit,'7':lambda:boot(True),'8':lambda:boot(False),'9':backup,'l':view_log,'u':update}
-            if iran: controls['i']=lambda:edit(True)
-            elif not SW.exists(): controls.update(f=finish,c=token)
-            if iran and val in ('a','w','g','o'): mode(dict(a='auto',w='wg',g='gre',o='off')[val])
-            elif val in controls:
-                if val not in ('3','4') or yes('Brief interruption. Continue?'): controls[val]()
-            else: print('Unknown option.')
-        except (ValueError,OSError,RuntimeError,sp.SubprocessError,KeyError,SyntaxError) as err: print('Error:',err)
+            if isinstance(action,list):
+                page(label,action)
+                continue
+            screen(label)
+            action()
+        except (ValueError,OSError,RuntimeError,sp.SubprocessError,KeyError,SyntaxError) as err:
+            print(color('Error: '+str(err),31))
+        input('\n Press Enter to return...')
+
+def menu():
+    control=[('Start',start),('Stop',lambda:confirmed(stop)),('Restart',lambda:confirmed(lambda:start(True))),
+             ('Enable autostart',lambda:boot(True)),('Disable autostart',lambda:boot(False))]
+    settings=[('List ports',show_ports),('Change ports',edit)]
+    if iran: settings.extend([('Client IPs - all ports',change_clients),('Client IPs - one port',lambda:change_clients(True))])
+    items=[('Status and tests',[('Status',status),('Test both tunnels',diagnose),('Recent logs',view_log)]),
+           ('Tunnel control',control),('Ports and access',settings)]
+    if iran:
+        items.append(('Select route',[('WireGuard',lambda:mode('wg')),('GRE / IPsec',lambda:mode('gre')),
+                    ('Automatic',lambda:mode('auto')),('Stop new flows',lambda:mode('off'))]))
+    elif not SW.exists(): items.append(('Pair servers',[('Show public code',token),('Finish pairing',finish)]))
+    items.extend([('Create backup',backup),('Update from GitHub',update)])
+    page('',items,True)
+
+def live_upgrade():
+    import hashlib
+    if BIN.read_bytes()==Path(__file__).read_bytes():
+        print('Already installed.')
+        return
+    require(hashlib.sha256(BIN.read_bytes()).hexdigest()=='0011497c9a01b92efb56a73117a39747af1a6f50dc71d3ffdf06198979b6357a','Expected stock 2.0.1. No changes made.')
+    verify()
+    saved=backup()
+    refresh=iran and active(BASE)
+    try:
+        put(BIN,Path(__file__).read_text(),0o755)
+        put(UNIT/BASE,MAIN_UNIT.replace('[Unit]','[Unit]\nWants=dualpath-monitor.service') if iran else MAIN_UNIT,0o644)
+        service('daemon-reload')
+        if refresh:
+            (RUN/'status').unlink(missing_ok=True)
+            service('restart',MON)
+            wait_monitor()
+    except BaseException:
+        for f,m in ((BIN,0o755),(UNIT/BASE,0o644)):
+            put(f,(saved/f.relative_to('/')).read_text(),m)
+        service('daemon-reload')
+        if refresh: service('restart',MON)
+        raise
+    print('DualPath 2.1.0 installed. Tunnel interfaces preserved.')
 
 def main():
     cmd=sys.argv[1] if len(sys.argv)>1 else ('menu' if Path(__file__).resolve()==BIN else 'install')
@@ -842,11 +974,14 @@ def main():
     lock=(RUN/('lock' if cmd in ('up','down') else 'monitor.lock' if cmd=='monitor' else 'admin.lock')).open('a')
     try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError: raise RuntimeError('Another DualPath operation is running. Close the other menu.')
+    if cmd=='live-upgrade':
+        context(json.loads(text(D/'config')))
+        return live_upgrade()
     if cmd=='_batch': return unattended(json.load(sys.stdin))
     if cmd=='setup': return launch()
     if cmd=='install': return install()
     context(json.loads((D/'config').read_text()))
-    ops={'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':lambda:edit(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
+    ops={'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
     require(cmd in ops,'See dualpath help')
     ops[cmd]()
 
