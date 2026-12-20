@@ -1,0 +1,46 @@
+name: DualPath release
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency:
+  group: dualpath-release
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'hesami/gre-tunnel' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate and build
+        run: |
+          set -euo pipefail
+          bash tools/check.sh
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python3 tools/build.py "$GITHUB_REF_NAME"
+          fi
+      - name: Publish stable assets without overwriting old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=$(python3 tools/build.py)
+          assets=(dist/dualpath.py dist/install.sh dist/dualpath.json dist/SHA256SUMS)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            if [[ "$GITHUB_EVENT_NAME" != release ]]; then
+              echo 'Release already exists. Publish a new version instead.' >&2
+              exit 1
+            fi
+            gh release upload "$tag" "${assets[@]}"
+          else
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "DualPath $tag" --notes-file RELEASE.md
+          fi

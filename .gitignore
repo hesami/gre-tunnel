@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+.env
+.env.*
+*.pem
+*.key
+*.conf
+*.log
+private
+psk
+dualpath-backups/
+*.zip
