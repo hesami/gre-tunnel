@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='2.1.0'
+VERSION='2.2.0'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -160,7 +160,11 @@ def parse(raw,legacy,reserved):
     return sorted(set(rows))
 
 def ports(raw=None):
-    reserved={2053,2096,3128,41820,51871,8787,4500}
+    reserved={2053,2096,3128,41820,wg_port(),8787,4500}
+    opt=options()
+    if opt.get('hooks'): reserved.update([19443,19444])
+    if opt.get('proxy'): reserved.update([13128,13129])
+    if opt.get('dashboard'): reserved.add(18787)
     reserved.update(map(int,re.findall(r'(?m)^(?:PROXY_PORT|WEB_PORT|ENC_UDP_PORT)="(\d+)"$',text(OLD/'gre.conf'))))
     if shutil.which('sshd'):
         reserved.update(int(s.split()[1]) for s in run('sshd','-T').splitlines() if s.startswith('port '))
@@ -178,9 +182,13 @@ def specs(rows):
 def make_rows(items,sources):
     lines=[]
     for item in items:
-        require(re.fullmatch('(tcp|udp)/[0-9]{1,5}',item),'Example: tcp/18443,udp/20000')
-        for src in sources:
-            lines.append(item.replace('/',' ')+' '+src)
+        require(re.fullmatch('(tcp|udp)/[0-9]{1,5}(:[0-9]{1,5})?',item),'Example: tcp/8000:8100,udp/20000')
+        proto,value=item.split('/')
+        bounds=list(map(int,value.split(':')))
+        lo,hi=bounds[0],bounds[-1]
+        require(lo<=hi and hi-lo<256,'Use ascending ranges of at most 256 ports')
+        for port in range(lo,hi+1):
+            for src in sources: lines.append(f'{proto} {port} {src}')
     return ports('\n'.join(lines))
 
 def get_sources():
@@ -285,15 +293,19 @@ def rules(rows):
     rules=[]
     def add(t,ch,s): rules.append((t,ch,s.split()))
     def f(ch,s): add('filter',ch,s)
-    for port in (500,4500,51871):
+    if 'encap = no' in text(SW):
+        f('INPUT',f'-s {R} -d {L} -p esp -j ACCEPT')
+    for port in (500,4500,wg_port()):
         f('INPUT',f'-s {R} -d {L} -p udp --dport {port} -j ACCEPT')
         f('INPUT',f'-d {L} -p udp --dport {port} -j DROP')
     f('INPUT',f'-p gre -s {b} -d {a} -m policy --dir in --pol ipsec --reqid 24731 -j ACCEPT')
     f('INPUT',f'-p gre -d {a} -j DROP')
     f('OUTPUT',f'-p gre -s {a} -m policy --dir out --pol none -j DROP')
+    opt=options()
     for k in NAMES:
         dev=DEV[k]; x,y=addr(k),addr(k,True)
         base=f'-i {dev} -s {y} -d {x}'
+        extra_rules(f,k,base,opt)
         f('INPUT',base+' -p icmp -j ACCEPT')
         f('INPUT',base+' -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT')
         for proto,p,src in rows:
@@ -327,6 +339,7 @@ def select(k,rows):
             lines.append(f'-A DP_PICK -s {src} -p {proto} --dport {p} -j DNAT --to-destination {addr(k,True)}')
     run('iptables-restore','-w','5','--noflush',data='\n'.join(lines+['COMMIT','']))
     put(RUN/'active',k)
+    snapshot()
 
 def exclusive():
     out=run('swanctl','--list-conns')
@@ -366,7 +379,8 @@ def setup():
             require(not ip.ip_network(f'10.231.{block}.0/30').overlaps(ip.ip_network(dst,strict=False)),'Existing route overlaps '+dst)
     wait_for_xfrm()
     require(not any('dualpath4' in ipt(t,'-S') for t in ('filter','mangle','nat')),'Stale rules')
-    require(not run('ss','-H','-lun','sport','=',':51871'),'UDP 51871 already in use')
+    udp=str(wg_port())
+    require(not run('ss','-H','-lun','sport','=',':'+udp),'UDP '+udp+' already in use')
     changing=iran and text(FWD)!='1'
     if iran:
         for proto,p,src in rows:
@@ -387,15 +401,16 @@ def setup():
             run('sysctl','-qw','net.ipv4.ip_forward=1')
         run('ip','addr','add',addr('outer')+'/32','dev','lo')
         run('ip','link','add','dp-wg','type','wireguard')
-        run('wg','set','dp-wg','private-key','/dev/stdin','listen-port','51871','peer',text(D/'peer'),'allowed-ips',addr('wg',True)+'/32','endpoint',c['REMOTE_IP']+':51871','persistent-keepalive','25',data=(D/'private').read_text())
+        run('wg','set','dp-wg','private-key','/dev/stdin','listen-port',udp,'peer',text(D/'peer'),'allowed-ips',addr('wg',True)+'/32','endpoint',c['REMOTE_IP']+':'+udp,'persistent-keepalive','25',data=(D/'private').read_text())
         run('ip','tunnel','add','dp-gre','mode','gre','local',addr('outer'),'remote',addr('outer',True),'ttl','64')
         for k in NAMES:
             if Path('/proc/sys/net/ipv6/conf',DEV[k],'disable_ipv6').exists():
                 run('sysctl','-qw','net.ipv6.conf.'+DEV[k]+'.disable_ipv6=1')
             run('ip','addr','add',addr(k)+'/30','dev',DEV[k])
-            run('ip','link','set',DEV[k],'mtu','1360','up')
+            run('ip','link','set',DEV[k],'mtu',text(D/'mtu') or '1360','up')
         load_ike()
         if iran: select('off',rows)
+        else: snapshot()
     except BaseException:
         down()
         raise
@@ -473,6 +488,7 @@ def monitor():
                 picker.changed(now)
                 print('new flows:',active,'->',new,'scores',scores,flush=True)
             put(RUN/'status',json.dumps(dict(time_utc=time.strftime('%FT%TZ',time.gmtime()),mode=mode,new_flows=new,scores=scores)))
+            snapshot()
             time.sleep(10)
 
 MAIN_UNIT="""[Unit]
@@ -511,7 +527,7 @@ WantedBy=multi-user.target"""
 def backup():
     dest=BACK/(time.strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(3))
     dest.mkdir(parents=True,mode=0o700)
-    for p in (BIN,UNIT/BASE,UNIT/MON,LOCAL,D):
+    for p in (BIN,UNIT/BASE,UNIT/MON,UNIT/WORKER,UNIT/HEALTH,UNIT/TIMER,LOCAL,D):
         if p.exists():
             target=dest/p.relative_to('/')
             target.parent.mkdir(parents=True,exist_ok=True)
@@ -579,7 +595,7 @@ def install(batch=None):
     else:
         require(not any((D/k).exists() for k in ('private','public','dualpath.conf','peer')),'Incomplete data. Check /etc/dualpath first.')
         require(not run('ss','-H','-lun','sport','=',':51871'),'UDP 51871 already used')
-    print('Use only with dedicated strongSwan. Ports UDP 500,4500,51871. Direct IPv4 and Xray host required.')
+    print(f'Use only with dedicated strongSwan. Ports UDP 500,4500,{wg_port()}. Direct IPv4 and Xray host required.')
     require(batch is not None or yes('Dedicated strongSwan only. Install dependencies, apply settings and allow a brief restart?'),'Canceled')
     dest=backup()
 
@@ -673,12 +689,16 @@ def change_clients(single=False):
         pick=input('Choose one protocol/port: ').strip().lower()
         require(pick in items,'Unknown port')
         items=[pick]
+    require(not (D/'ddns').exists() or json.loads(text(D/'ddns'))[1] not in items,'Disable DDNS first')
     keep=[r for r in old if f'{r[0]}/{r[1]}' not in items]
     new=sorted(set(keep+make_rows(items,get_sources())))
     if new==old: print('No changes.'); return
     print(format_rows(new))
     if not yes('Replace client access for '+', '.join(items)+'?'): return
     backup()
+    apply_clients(old,new)
+
+def apply_clients(old,new):
     if not active(BASE):
         put(D/'ports',format_rows(new))
         return
@@ -712,6 +732,7 @@ def change_clients(single=False):
 
 def edit(acl=False):
     if acl: return change_clients()
+    require(not (D/'ddns').exists(),'Disable DDNS first')
     rows=ports()
     if acl:
         require(iran,'Client IP rules are managed on Iran')
@@ -737,6 +758,7 @@ def edit(acl=False):
 def mode(value):
     require(iran and value in MODES,'On Iran: mode wg|auto|gre|off')
     put(D/'mode',value)
+    snapshot()
     print('Requested',value,'for new connections. Check status in 20 seconds.' if active(MON) else 'Saved. Monitor is stopped.')
 
 def boot(on):
@@ -925,15 +947,545 @@ def menu():
         items.append(('Select route',[('WireGuard',lambda:mode('wg')),('GRE / IPsec',lambda:mode('gre')),
                     ('Automatic',lambda:mode('auto')),('Stop new flows',lambda:mode('off'))]))
     elif not SW.exists(): items.append(('Pair servers',[('Show public code',token),('Finish pairing',finish)]))
+    items.append(('Services and maintenance',tools_menu))
     items.extend([('Create backup',backup),('Update from GitHub',update)])
     page('',items,True)
+
+# Optional services. systemd passes only the worker configuration to a dynamic UID.
+WORKER='dualpath-tools.service'
+TIMER='dualpath-health.timer'
+HEALTH='dualpath-health.service'
+VIEW=Path('/run/dualpath-view')
+PROXY='http://127.0.0.1:13128'
+WORKER_UNIT="""[Unit]
+Description=DualPath private relays and dashboard
+After=dualpath.service
+Requires=dualpath.service
+PartOf=dualpath.service
+[Service]
+DynamicUser=yes
+Group=proxy
+LoadCredential=worker.json:/etc/dualpath/worker.json
+ExecStart=/usr/local/sbin/dualpath _serve
+Restart=on-failure
+RestartSec=5
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+[Install]
+WantedBy=dualpath.service"""
+HEALTH_UNIT="""[Unit]
+Description=DualPath periodic health and DNS checks
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dualpath _health
+TimeoutStartSec=240"""
+TIMER_UNIT="""[Unit]
+Description=DualPath maintenance
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=60
+[Install]
+WantedBy=timers.target"""
+
+def options():
+    return json.loads(text(D/'worker.json') or '{}')
+
+def extra_rules(f,k,base,opt):
+    if opt.get('proxy'):
+        if iran:
+            # Only the worker's proxy group may bypass the local UID gate.
+            f('OUTPUT',f'-d {addr(k,True)} -p tcp --dport 13129 -m owner ! --gid-owner proxy -j REJECT')
+            if k=='wg':
+                for uid in opt['uids']:
+                    f('OUTPUT',f'-o lo -d 127.0.0.1 -p tcp --dport 13128 -m owner --uid-owner {int(uid)} -j ACCEPT')
+                f('OUTPUT','-o lo -d 127.0.0.1 -p tcp --dport 13128 -j REJECT')
+        else:
+            f('INPUT',base+' -p tcp --dport 13129 -j ACCEPT')
+            f('INPUT',f'-d {addr(k)} -p tcp --dport 13129 -j DROP')
+    if opt.get('hooks') and not iran:
+        f('OUTPUT',f'-d {addr(k,True)} -p tcp --dport 19444 -m owner ! --gid-owner proxy -j REJECT')
+        if k=='wg':
+            for uid in opt['hook_uids']:
+                f('OUTPUT',f'-o lo -d 127.0.0.1 -p tcp --dport 19443 -m owner --uid-owner {int(uid)} -j ACCEPT')
+            f('OUTPUT','-o lo -d 127.0.0.1 -p tcp --dport 19443 -j REJECT')
+    if opt.get('hooks') and iran:
+        f('INPUT',base+' -p tcp --dport 19444 -j ACCEPT')
+        f('INPUT',f'-d {addr(k)} -p tcp --dport 19444 -j DROP')
+
+def domain(value):
+    value=value.lower()
+    require(len(value)<=253 and '.' in value and all(re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',s) for s in value.split('.')),'Invalid hostname')
+    return value
+
+def public_ip(value):
+    a=ip.IPv4Address(value)
+    require(a.is_global and not a.is_multicast and not a.is_reserved and str(a) not in (c['LOCAL_IP'],c['REMOTE_IP'],'168.63.129.16'),'Public Internet destination required')
+    return str(a)
+
+def proxy_request(header):
+    from urllib.parse import urlsplit
+    lines=header.decode('ascii').split('\r\n')
+    method,target,version=lines[0].split(' ')
+    require(version in ('HTTP/1.0','HTTP/1.1'),'Invalid HTTP version')
+    if method=='CONNECT':
+        host,port=target.split(':')
+        require(port=='443','HTTPS only')
+        return domain(host),443,b''
+    # APT over HTTP: rebuild a single origin-form request, never tunnel arbitrary data to port 80.
+    u=urlsplit(target)
+    require(method in ('GET','HEAD') and u.scheme=='http' and u.hostname and u.port in (None,80) and not u.username and not u.password and not u.fragment,'Unsupported proxy request')
+    host=domain(u.hostname)
+    path=(u.path or '/')+('?'+u.query if u.query else '')
+    require(all(32<ord(x)<127 for x in path),'Invalid path')
+    request=[f'{method} {path} HTTP/1.1','Host: '+host,'Connection: close']
+    for line in lines[1:]:
+        name,_,v=line.partition(':')
+        if name.lower() in ('range','if-range','if-modified-since','if-none-match','user-agent') and v.isprintable():
+            request.append(name+': '+v.strip())
+    return host,80,('\r\n'.join(request)+'\r\n\r\n').encode()
+
+async def connect_public(host,port):
+    import asyncio
+    records=await asyncio.get_running_loop().getaddrinfo(host,port,family=socket.AF_INET,type=socket.SOCK_STREAM)
+    for record in records:
+        target=public_ip(record[4][0])
+        try: return await asyncio.open_connection(target,port,family=socket.AF_INET)
+        except OSError: continue
+    raise OSError('No destination reachable')
+
+async def peer_link(port):
+    import asyncio
+    paths=NAMES
+    if iran:
+        state=json.loads(text(VIEW) or '{}')
+        route=state.get('active')
+        mode=state.get('mode')
+        require(mode in ('wg','gre','auto'),'Disabled')
+        if mode in NAMES: paths=[mode]
+        elif route=='gre': paths=['gre','wg']
+    for k in paths:
+        try:
+            return await asyncio.wait_for(asyncio.open_connection(addr(k,True),port,local_addr=(addr(k),0)),4)
+        except (OSError,asyncio.TimeoutError): continue
+    raise OSError('Both paths unavailable')
+
+async def pump(reader,writer):
+    import asyncio
+    while True:
+        data=await asyncio.wait_for(reader.read(65536),600)
+        if not data:
+            if writer.can_write_eof(): writer.write_eof()
+            return
+        writer.write(data)
+        await asyncio.wait_for(writer.drain(),60)
+
+async def worker(opt):
+    import asyncio
+    count=0
+    async def handle(reader,writer,kind,peer):
+        nonlocal count
+        count+=1
+        upstream=None
+        try:
+            if count>128 or (peer and writer.get_extra_info('peername')[0]!=peer): return
+            if kind=='dashboard':
+                request=await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),10)
+                import hmac
+                auth=b'Basic '+base64.b64encode(('admin:'+opt['dashboard']).encode())
+                valid=any(h.lower().startswith(b'authorization:') and hmac.compare_digest(h.partition(b':')[2].strip(),auth) for h in request.split(b'\r\n')[1:])
+                if valid:
+                    import html
+                    state=html.escape(json.dumps(json.loads(text(VIEW) or '{}'),indent=2))
+                    payload=('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="15">'
+                             '<title>DualPath</title><style>body{background:#102333;color:#bef5ee;font:16px monospace;margin:5%}</style>'
+                             '<h1>DualPath</h1><p>Read only / refresh 15s</p><pre>'+state+'</pre>').encode()
+                    writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n'+payload)
+                else: writer.write(b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="DualPath"\r\nConnection: close\r\n\r\n')
+                await writer.drain()
+                return
+            if kind=='exit':
+                try:
+                    host,port,request=proxy_request(await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),15))
+                    remote,upstream=await asyncio.wait_for(connect_public(host,port),20)
+                except (OSError,ValueError,asyncio.TimeoutError):
+                    writer.write(b'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+                    await writer.drain()
+                    return
+                if request:
+                    upstream.write(request)
+                    await pump(remote,writer)
+                    return
+                writer.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+            elif kind=='backend':
+                require(json.loads(text(VIEW) or '{}').get('mode') in ('wg','gre','auto'),'Disabled')
+                remote,upstream=await asyncio.wait_for(asyncio.open_connection('127.0.0.1',opt['hooks']),5)
+            else:
+                remote,upstream=await peer_link(13129 if kind=='client' else 19444)
+            tasks=[asyncio.create_task(pump(reader,upstream)),asyncio.create_task(pump(remote,writer))]
+            try: await asyncio.gather(*tasks)
+            finally:
+                for task in tasks: task.cancel()
+        except (OSError,ValueError,asyncio.TimeoutError,asyncio.IncompleteReadError,asyncio.LimitOverrunError): pass
+        finally:
+            count-=1
+            if upstream: upstream.close()
+            writer.close()
+    servers=[]
+    async def listen(host,port,kind,peer=None):
+        servers.append(await asyncio.start_server(lambda r,w:handle(r,w,kind,peer),host,port,limit=32768))
+    if opt.get('proxy'):
+        if iran: await listen('127.0.0.1',13128,'client')
+        else:
+            for k in NAMES: await listen(addr(k),13129,'exit',addr(k,True))
+    if opt.get('hooks'):
+        if iran:
+            for k in NAMES: await listen(addr(k),19444,'backend',addr(k,True))
+        else: await listen('127.0.0.1',19443,'hooks')
+    if opt.get('dashboard'): await listen('127.0.0.1',18787,'dashboard')
+    await asyncio.gather(*(server.serve_forever() for server in servers))
+
+def snapshot():
+    if not (D/'worker.json').exists(): return
+    data=dict(role=c['ROLE'],mode=text(D/'mode'),active=text(RUN/'active'),updated=time.strftime('%FT%TZ',time.gmtime()))
+    if options().get('dashboard'):
+        data['monitor']=json.loads(text(RUN/'status') or '{}')
+        data['interfaces']={dev:{key:text(Path('/sys/class/net',dev,'statistics',key)) for key in ('rx_bytes','tx_bytes')} for dev in DEV.values()}
+    put(VIEW,json.dumps(data),0o644)
+
+def configure_worker(key,value,users=None):
+    opt=options()
+    if value and not opt.get(key):
+        port={'proxy':13128 if iran else 13129,'hooks':19444 if iran else 19443,'dashboard':18787}[key]
+        require(not run('ss','-H','-lnt','sport','=',':'+str(port)),'TCP port already in use: '+str(port))
+    if value: opt[key]=value
+    else: opt.pop(key,None)
+    if key=='hooks' and not iran:
+        if value: opt['hook_uids']=sorted(set([0]+users))
+        else: opt.pop('hook_uids',None)
+    if key=='proxy' and iran:
+        if value:
+            require(not integrations() or set(opt.get('uids',[]))<=set([0]+users),'Remove integrations before revoking users')
+            opt['uids']=sorted(set([0]+users))
+        else: opt.pop('uids',None)
+    import grp
+    grp.getgrnam('proxy')
+    opt['config']=c
+    enabled=any(opt.get(k) for k in ('proxy','hooks','dashboard'))
+    require(yes('Apply changes and briefly restart active tunnels on this host?'),'Canceled')
+    backup()
+    previous=text(D/'worker.json')
+    running=active(BASE)
+    def apply(raw):
+        if raw:
+            put(D/'worker.json',raw)
+            put(UNIT/WORKER,WORKER_UNIT,0o644)
+            service('daemon-reload')
+            service('enable',WORKER)
+        else:
+            if (UNIT/WORKER).exists(): service('disable','--now',WORKER)
+            (D/'worker.json').unlink(missing_ok=True)
+            VIEW.unlink(missing_ok=True)
+        if running:
+            start(True)
+            if raw:
+                service('start',WORKER)
+                time.sleep(1)
+                require(active(WORKER),'Check journalctl -u '+WORKER)
+    try:
+        apply(json.dumps(opt) if enabled else '')
+        timer_sync()
+    except BaseException:
+        apply(previous)
+        timer_sync()
+        raise
+
+def enable_proxy():
+    import pwd
+    users=[]
+    if iran:
+        names=input('Additional local users, comma separated (root always allowed): ').strip()
+        for name in filter(None,names.split(',')): users.append(pwd.getpwnam(name.strip()).pw_uid)
+    configure_worker('proxy',True,users)
+    print(PROXY if iran else 'Private proxy enabled for Iran.')
+
+def hooks():
+    import pwd
+    users=[]
+    port=True
+    if iran:
+        port=int(input('Dedicated webhook backend on 127.0.0.1, port: '))
+        require(1024<=port<=65535 and port not in (13128,13129,18787,19443,19444),'Invalid backend port')
+        with socket.create_connection(('127.0.0.1',port),3): pass
+    else:
+        print('Forward only verified webhook paths from your HTTPS server to 127.0.0.1:19443.')
+        users.append(pwd.getpwnam(input('Web server user [www-data]: ').strip() or 'www-data').pw_uid)
+    configure_worker('hooks',port,users)
+
+def dashboard():
+    token=secrets.token_urlsafe(24)
+    configure_worker('dashboard',token)
+    print('SSH -L 18787:127.0.0.1:18787 | http://127.0.0.1:18787 | admin | password:',token)
+
+def integrations():
+    return json.loads(text(D/'integrations') or '{}')
+
+def require_proxy(uid):
+    opt=options()
+    require(iran and opt.get('proxy') and uid in opt['uids'],'Enable proxy and include this Linux user first')
+    require(active(WORKER),'Start DualPath and its proxy first')
+
+def git_proxy(enable):
+    import pwd
+    name=input('Git Linux user [root]: ').strip() or 'root'
+    user=pwd.getpwnam(name)
+    host=input('HTTPS domain (blank for all): ').strip()
+    key='http.'+('https://'+domain(host)+'.' if host else '')+'proxy'
+    args=['runuser','-u',user.pw_name,'--','env','-i','HOME='+user.pw_dir,'PATH=/usr/bin:/bin','git','config','--global']
+    current=run(*args,'--get-all',key,check=False)
+    state=integrations()
+    tag='git:'+name+':'+host
+    if enable:
+        require_proxy(user.pw_uid)
+        require(not current and tag not in state,'Existing Git proxy setting, left untouched')
+        run(*args,'--add',key,PROXY)
+        state[tag]=[name,key]
+    else:
+        require(tag in state and current==PROXY,'No matching managed Git setting')
+        run(*args,'--unset-all',key)
+        del state[tag]
+    put(D/'integrations',json.dumps(state))
+
+def managed_file(name):
+    if name=='apt':
+        return Path('/etc/apt/apt.conf.d/99dualpath'),f'Acquire::http::Proxy "{PROXY}";\nAcquire::https::Proxy "{PROXY}";\nAcquire::http::Pipeline-Depth "0";'
+    require(re.fullmatch('[a-zA-Z0-9_@.-]+[.]service',name) and not name.startswith('dualpath'),'Invalid application service')
+    lines=['[Service]']
+    for key,value in [('http_proxy',PROXY),('https_proxy',PROXY),('no_proxy','localhost,127.0.0.1,::1')]:
+        for k in (key,key.upper()): lines.append(f'Environment="{k}={value}"')
+    return UNIT/(name+'.d')/'90-dualpath.conf','\n'.join(lines)
+
+def integrate(name,enable):
+    import pwd
+    state=integrations()
+    path,body=managed_file(name)
+    restart=False
+    if enable:
+        require(not path.exists() and not path.is_symlink() and name not in state,'Existing file left untouched')
+        if name=='apt': user='_apt'
+        else:
+            require(run('systemctl','show','-p','LoadState','--value',name)=='loaded','Service not installed')
+            user=run('systemctl','show','-p','User','--value',name) or 'root'
+        require_proxy(int(user) if user.isdigit() else pwd.getpwnam(user).pw_uid)
+    else:
+        require(name in state and not path.is_symlink() and text(path)==body,'Missing or modified managed file, left untouched')
+    if name!='apt' and active(name):
+        restart=yes('Restart '+name+' now? This can interrupt jobs or containers.')
+    if enable:
+        path.parent.mkdir(parents=True,exist_ok=True,mode=0o755)
+        put(path,body,0o644)
+        state[name]=True
+    else:
+        path.unlink()
+        del state[name]
+    put(D/'integrations',json.dumps(state))
+    if name!='apt':
+        service('daemon-reload')
+        if restart: service('restart',name)
+        else: print('Effective on next service start.')
+
+def proxy_test(speed=False):
+    require_proxy(0)
+    if speed:
+        require(yes('Download 25 MB twice, including a DIRECT connection?'),'Canceled')
+    urls=['https://speed.cloudflare.com/__down?bytes=25000000'] if speed else ['https://'+h+'/' for h in ('api.telegram.org','github.com','gitlab.com')]
+    for url in urls:
+        for via in ([PROXY,''] if speed else [PROXY]):
+            result=sp.run(['curl','-q','-sS','-o','/dev/null','--noproxy','','--proxy',via,'--max-time','60','-w','%{http_code} %{speed_download}',url],text=True,capture_output=True)
+            print(url,via or 'direct',result.stdout+' (HTTP status, bytes/sec)' if not result.returncode else result.stderr.strip())
+
+def proxy_menu():
+    items=[('Enable / change allowed users',enable_proxy),('Disable proxy',disable_proxy),('Status',tools_status)]
+    if iran:
+        items.extend([('Test Telegram, GitHub, GitLab',proxy_test),('Speed comparison',lambda:proxy_test(True)),
+                      ('Enable Git HTTPS',lambda:git_proxy(True)),('Disable Git HTTPS',lambda:git_proxy(False))])
+        for label,name in [('APT','apt'),('GitLab Runner','gitlab-runner.service'),('Docker','docker.service'),('Telegram bot / custom service','')]:
+            def change(on,n=name): integrate(n or input('Systemd unit (example: bot.service): ').strip(),on)
+            items.append((label,[('Enable',lambda fn=change:fn(True)),('Disable',lambda fn=change:fn(False))]))
+    page('Proxy',items)
+
+def disable_proxy():
+    require(not integrations(),'Remove managed integrations before disabling proxy')
+    configure_worker('proxy',False)
+
+def tools_status():
+    opt=options()
+    print('Worker:',active(WORKER),'| proxy:',bool(opt.get('proxy')),'| UIDs:',opt.get('uids',[]),'| hooks:',opt.get('hooks',False),'| dashboard:',bool(opt.get('dashboard')))
+    print('Managed:',list(integrations()),'| watchdog:',(D/'watchdog').exists(),'| DDNS:',text(D/'ddns') or 'off')
+
+def timer_sync():
+    if (D/'watchdog').exists() or (D/'ddns').exists() or options().get('dashboard'):
+        put(UNIT/HEALTH,HEALTH_UNIT,0o644)
+        put(UNIT/TIMER,TIMER_UNIT,0o644)
+        service('daemon-reload')
+        service('enable','--now',TIMER)
+    elif (UNIT/TIMER).exists(): service('disable','--now',TIMER)
+
+def watchdog():
+    if (D/'watchdog').exists(): (D/'watchdog').unlink()
+    else: put(D/'watchdog','yes')
+    timer_sync()
+    tools_status()
+
+def resolve_client(host):
+    return sorted({public_ip(r[4][0])+'/32' for r in socket.getaddrinfo(domain(host),None,socket.AF_INET,socket.SOCK_STREAM)})
+
+def ddns():
+    require(iran,'Only on Iran')
+    host=input('DDNS hostname (blank to stop refresh and keep current IPs): ').strip()
+    if not host:
+        (D/'ddns').unlink(missing_ok=True)
+    else:
+        current=ports()
+        print(', '.join(specs(current)))
+        item=input('One protocol/port to replace its client list: ').strip()
+        require(item in specs(current),'Unknown port')
+        sources=resolve_client(host)
+        require(sources and yes('Replace allowed clients of '+item+' with '+str(sources)+' and trust future DNS answers?'),'Canceled')
+        backup()
+        refresh_ddns(host,item,sources)
+        put(D/'ddns',json.dumps([host,item]))
+    timer_sync()
+
+def refresh_ddns(host,item,sources=None):
+    old=ports()
+    require(item in specs(old),'DDNS port missing')
+    sources=sources or resolve_client(host)
+    require(sources,'No addresses, keeping previous ACL')
+    new=sorted(set([row for row in old if f'{row[0]}/{row[1]}'!=item]+make_rows([item],sources)))
+    if new!=old: apply_clients(old,new)
+
+def health():
+    if not active(BASE): return
+    snapshot()
+    if (D/'watchdog').exists() and not (iran and text(D/'mode')=='off'):
+        alive=any('ttl=' in run('ping','-4','-n','-I',DEV[k],'-c','3','-W','2',addr(k,True),check=False) for k in NAMES)
+        if not alive and time.monotonic()-float(text(RUN/'retry') or '-300')>=300:
+            put(RUN/'retry',str(time.monotonic()))
+            if active(BASE): start(True)
+    if iran and (D/'ddns').exists(): refresh_ddns(*json.loads(text(D/'ddns')))
+
+def tune_mtu():
+    value=input('MTU 1280..1400, blank to probe both paths: ').strip()
+    if not value:
+        for size in range(1400,1279,-10):
+            if all('ttl=' in run('ping','-4','-M','do','-s',str(size-28),'-c','1','-W','1','-I',DEV[k],addr(k,True),check=False) for k in NAMES):
+                value=str(size)
+                break
+    require(value.isdigit() and 1280<=int(value)<=1400,'No usable MTU')
+    require(yes('Apply MTU '+value+' on both interfaces? Set the peer too.'),'Canceled')
+    if active(BASE):
+        previous=text(D/'mtu') or '1360'
+        try:
+            for dev in DEV.values(): run('ip','link','set',dev,'mtu',value)
+        except BaseException:
+            for dev in DEV.values(): run('ip','link','set',dev,'mtu',previous,check=False)
+            raise
+    put(D/'mtu',value)
+
+def wg_port():
+    port=int(text(D/'wg-port') or '51871')
+    require(1024<=port<=65535 and port!=4500,'Invalid WireGuard port')
+    return port
+
+def transport():
+    require(not active(BASE),'Stop both hosts first, then configure identical settings on both.')
+    value=int(input('WireGuard UDP port ['+str(wg_port())+']: ').strip() or wg_port())
+    require(1024<=value<=65535 and value not in (4500,13128,13129,18787,19443,19444),'Invalid or reserved UDP port')
+    require(not run('ss','-H','-lun','sport','=',':'+str(value)),'Port in use')
+    mode=input('IPsec encapsulation (udp / esp): ').strip()
+    require(mode in ('udp','esp'),'Choose udp or esp')
+    previous=text(SW)
+    require('encap = ' in previous and yes('Apply on this stopped host? Update both firewalls before starting.'),'Canceled')
+    old=wg_port()
+    backup()
+    try:
+        put(D/'wg-port',str(value))
+        put(SW,re.sub('encap = (yes|no)','encap = '+('yes' if mode=='udp' else 'no'),previous))
+        verify()
+    except BaseException:
+        put(D/'wg-port',str(old))
+        put(SW,previous)
+        raise
+
+def ike_secret(show=False):
+    require(sys.stdin.isatty() and sys.stdout.isatty(),'Private terminal required')
+    old=re.search(r'secret = 0x([0-9a-f]{64})',text(SW))
+    require(old,'Missing IKE secret')
+    if show:
+        if yes('Reveal private IKE key on this terminal?'): print(old[1])
+        return
+    require(not active(BASE),'Stop both tunnels first. Set the same key on Outside and Iran, then start both.')
+    new=getpass.getpass('New shared IKE key (64 lowercase hex digits): ')
+    require(re.fullmatch('[0-9a-f]{64}',new),'Invalid key')
+    backup()
+    previous=text(SW)
+    try:
+        put(SW,previous.replace(old[0],'secret = 0x'+new))
+        if iran: put(D/'psk',new)
+        verify()
+    except BaseException:
+        put(SW,previous)
+        if iran: put(D/'psk',old[1])
+        raise
+
+def audit():
+    rows=verify()
+    require(active(BASE),'Tunnel stopped')
+    owned=json.loads(text(RUN/'owned'))
+    for t,ch,v in rules(rows):
+        require([t,ch,v] in owned,'Firewall state differs, restart DualPath')
+        ipt(t,'-C',ch,*v)
+    print('Checked keys, permissions and firewall rules. IPsec installed:',installed())
+    if iran and any(src=='0.0.0.0/0' for _,_,src in rows): print('Warning: unrestricted IPv4 clients')
+    tools_status()
+
+def uninstall():
+    require(not integrations(),'Remove managed Git and service proxy settings first')
+    require(input('Stop and remove DualPath, keeping backup and shared packages? Type REMOVE: ')=='REMOVE','Canceled')
+    backup()
+    if (UNIT/TIMER).exists(): service('disable','--now',TIMER)
+    stop()
+    for unit in (WORKER,MON,BASE):
+        if (UNIT/unit).exists(): service('disable',unit)
+    for unit in (WORKER,HEALTH,TIMER,MON,BASE): (UNIT/unit).unlink(missing_ok=True)
+    service('daemon-reload')
+    VIEW.unlink(missing_ok=True)
+    BIN.unlink(missing_ok=True)
+    shutil.rmtree(D)
+    print('Removed DualPath. Backups, shared packages and AppArmor local settings kept.')
+    raise SystemExit(0)
+
+def tools_menu():
+    items=[('Status',tools_status),('Outbound proxy',proxy_menu),('Inbound webhooks',[('Enable',hooks),('Disable',lambda:configure_worker('hooks',False))]),
+           ('Dashboard',[('Enable / reset password',dashboard),('Disable',lambda:configure_worker('dashboard',False))]),
+           ('Security audit',audit),('MTU',tune_mtu),('Toggle watchdog',watchdog),
+           ('IPsec transport / WireGuard UDP port',transport),('Show IKE secret',lambda:ike_secret(True)),('Rotate IKE secret',ike_secret)]
+    if iran: items.append(('DDNS client',ddns))
+    items.extend([('Panel / client help',lambda:print('Use the Iran public IP and the same application port on both servers. Bind the exit application to both tunnel IPs. Never forward SSH or panel admin ports.')),
+                  ('Uninstall',uninstall)])
+    page('Services and maintenance',items)
+
 
 def live_upgrade():
     import hashlib
     if BIN.read_bytes()==Path(__file__).read_bytes():
         print('Already installed.')
         return
-    require(hashlib.sha256(BIN.read_bytes()).hexdigest()=='0011497c9a01b92efb56a73117a39747af1a6f50dc71d3ffdf06198979b6357a','Expected stock 2.0.1. No changes made.')
+    require(hashlib.sha256(BIN.read_bytes()).hexdigest() in ('0011497c9a01b92efb56a73117a39747af1a6f50dc71d3ffdf06198979b6357a','8b14bddf172f74002d8841e774357421d1032aeb92ddabca60931bfff88d5d0d'),'Expected stock 2.0.1 or 2.1.0. No changes made.')
     verify()
     saved=backup()
     refresh=iran and active(BASE)
@@ -951,7 +1503,7 @@ def live_upgrade():
         service('daemon-reload')
         if refresh: service('restart',MON)
         raise
-    print('DualPath 2.1.0 installed. Tunnel interfaces preserved.')
+    print('DualPath 2.2.0 installed. Tunnel interfaces preserved.')
 
 def main():
     cmd=sys.argv[1] if len(sys.argv)>1 else ('menu' if Path(__file__).resolve()==BIN else 'install')
@@ -960,8 +1512,14 @@ def main():
         return
     if cmd in ('-h','--help','help'):
         print(__doc__)
-        print('setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | mode wg|gre|auto|off | enable | disable | backup')
+        print('setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | client-port | tools | proxy | proxy-test | hooks | audit | mode wg|gre|auto|off | enable | disable | backup')
         return
+    if cmd=='_serve':
+        require(os.geteuid()!=0,'Worker requires an unprivileged user')
+        import asyncio
+        opt=json.loads((Path(os.environ['CREDENTIALS_DIRECTORY'])/'worker.json').read_text())
+        context(opt['config'])
+        return asyncio.run(worker(opt))
     require(os.geteuid()==0,'Use sudo')
     os.umask(0o077)
     for p in (D,RUN):
@@ -973,7 +1531,9 @@ def main():
         return apply_update()
     lock=(RUN/('lock' if cmd in ('up','down') else 'monitor.lock' if cmd=='monitor' else 'admin.lock')).open('a')
     try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    except BlockingIOError: raise RuntimeError('Another DualPath operation is running. Close the other menu.')
+    except BlockingIOError:
+        if cmd=='_health': return
+        raise RuntimeError('Another DualPath operation is running. Close the other menu.')
     if cmd=='live-upgrade':
         context(json.loads(text(D/'config')))
         return live_upgrade()
@@ -981,7 +1541,7 @@ def main():
     if cmd=='setup': return launch()
     if cmd=='install': return install()
     context(json.loads((D/'config').read_text()))
-    ops={'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
+    ops={'tools':tools_menu,'proxy':proxy_menu,'proxy-test':proxy_test,'hooks':hooks,'audit':audit,'_health':health,'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
     require(cmd in ops,'See dualpath help')
     ops[cmd]()
 
