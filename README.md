@@ -1,4 +1,8 @@
-# GRE Tunnel · DualPath 2.3.0
+# GRE Tunnel · DualPath 2.4.0
+
+## نسخه 2.4.0
+
+وب‌هوک مدیریت‌شدهٔ HiDeploy اکنون با انتقال عمومی پورت خاموش هم کار می‌کند. ابتدا DualPath را روی هر دو سرور ارتقا دهید. HiDeploy مسیر اختصاصی را با فرمان‌های `dualpath hooks-managed origin` در ایران و `dualpath hooks-managed edge` در خارج فعال می‌کند. برای توقف مستقل این مسیر روی هر دو میزبان از `dualpath hooks-managed disable` استفاده کنید.
 
 ## نسخه 2.3.0
 
@@ -85,3 +89,14 @@ sudo dualpath
 - شمارهٔ پورت در هر دو سمت باید یکسان باشد. مقصد روی خود میزبان خروجی اجرا شود و روی آدرس‌های تونل یا تمام IPv4 گوش دهد. پورت‌های مدیریتی را انتخاب نکنید. سرورهای پشت NAT، انتقال IPv6 و فوروارد به کانتینر Docker در این انتشار پشتیبانی نمی‌شوند.
 - حالت اولیهٔ نصب جدید WireGuard است. حالت auto تأخیر، افت بسته و امکان اتصال به اولین پورت TCP را می‌سنجد. سرعت دانلود یا احراز هویت برنامه را نمی‌سنجد. تغییر مسیر فقط به جریان‌های تازه اعمال می‌شود.
 - برای بازگرداندن نسخه قبلی [راهنمای مدیریت](docs/OPERATIONS.fa.md) را بخوانید. تنظیمات مدیر قدیمی خودکار منتقل نمی‌شوند.
+
+### Managed HiDeploy webhook relay
+
+Pair both hosts first. HiDeploy calls `dualpath hooks-managed origin` on Iran
+(loopback backend 19445) and `dualpath hooks-managed edge` on Turkey
+(root-only loopback 19443). Initial activation briefly restarts the local tunnel.
+Unlike interactive hooks, this explicit service remains active when public port
+forwarding is off. Only the peer can reach TCP 19444 over WireGuard or GRE/IPsec.
+A failed WireGuard connection falls back to GRE. Requests already sent are never
+replayed. Disable the relay explicitly with `dualpath hooks-managed disable`
+on each host. Never expose the loopback ports or forward them publicly.

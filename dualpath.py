@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='2.3.0'
+VERSION='2.4.0'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -482,7 +482,9 @@ def monitor():
             now=time.monotonic()
             new=picker.choose(active,scores,mode,now)
             if new=='gre' and not installed(): new='off'
-            if (mode!='off' or options().get('proxy') and proxy_mode() in ('auto','gre')) and now-last_retry>120 and not installed():
+            opt=options()
+            needs_gre=mode!='off' or opt.get('independent_hooks') or (opt.get('proxy') and proxy_mode() in ('auto','gre'))
+            if needs_gre and now-last_retry>120 and not installed():
                 last_retry=now
                 run('swanctl','--initiate','--child','dp-child','--timeout','3',check=False)
             if new!=active:
@@ -1190,7 +1192,7 @@ async def worker(opt):
                     return
                 writer.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
             elif kind=='backend':
-                require(json.loads(text(VIEW) or '{}').get('mode') in ('wg','gre','auto'),'Disabled')
+                require(opt.get('independent_hooks') or json.loads(text(VIEW) or '{}').get('mode') in ('wg','gre','auto'),'Disabled')
                 remote,upstream=await asyncio.wait_for(asyncio.open_connection('127.0.0.1',opt['hooks']),5)
             else:
                 remote,upstream=await peer_link(13129 if kind=='client' else 19444,route)
@@ -1251,13 +1253,16 @@ def snapshot():
         data['interfaces']={dev:{key:text(Path('/sys/class/net',dev,'statistics',key)) for key in ('rx_bytes','tx_bytes')} for dev in DEV.values()}
     put(VIEW,json.dumps(data),0o644)
 
-def configure_worker(key,value,users=None):
+def configure_worker(key,value,users=None,*,dedicated=False):
     opt=options()
     if value and not opt.get(key):
         port={'proxy':13128 if iran else 13129,'hooks':19444 if iran else 19443,'dashboard':18787}[key]
         require(not run('ss','-H','-lnt','sport','=',':'+str(port)),'TCP port already in use: '+str(port))
     if value: opt[key]=value
     else: opt.pop(key,None)
+    if key=='hooks':
+        if dedicated and iran and value: opt['independent_hooks']=True
+        else: opt.pop('independent_hooks',None)
     if key=='hooks' and not iran:
         if value: opt['hook_uids']=sorted(set([0]+users))
         else: opt.pop('hook_uids',None)
@@ -1272,7 +1277,7 @@ def configure_worker(key,value,users=None):
     grp.getgrnam('proxy')
     opt['config']=c
     enabled=any(opt.get(k) for k in ('proxy','hooks','dashboard'))
-    require(yes('Apply changes and briefly restart active tunnels on this host?'),'Canceled')
+    if not dedicated: require(yes('Apply changes and briefly restart active tunnels on this host?'),'Canceled')
     backup()
     previous=text(D/'worker.json')
     running=active(BASE)
@@ -1309,6 +1314,24 @@ def enable_proxy():
     configure_worker('proxy',True,users)
     if iran and not (D/'proxy-mode').exists(): set_proxy_mode('auto')
     print(PROXY if iran else 'Private proxy enabled for Iran.')
+
+def dedicated_hooks():
+    require(len(sys.argv)==3 and sys.argv[2] in ('origin','edge','disable'),'Use hooks-managed origin|edge|disable')
+    role=sys.argv[2]
+    opt=options()
+    if role=='disable':
+        if opt.get('hooks'): configure_worker('hooks',False,dedicated=True)
+        return
+    require((role=='origin')==iran,'Wrong DualPath role')
+    port=19445 if iran else True
+    if iran:
+        with socket.create_connection(('127.0.0.1',port),3): pass
+    if opt.get('hooks'):
+        require((opt['hooks']==port and opt.get('independent_hooks')) if iran else opt.get('hook_uids')==[0],
+                'Existing relay differs. Review it before switching.')
+        require(active(WORKER),'Relay worker inactive')
+        return
+    configure_worker('hooks',port,[],dedicated=True)
 
 def hooks():
     import pwd
@@ -1592,7 +1615,7 @@ def live_upgrade():
     if BIN.read_bytes()==Path(__file__).read_bytes():
         print('Already installed.')
         return
-    require(hashlib.sha256(BIN.read_bytes()).hexdigest() in ('8824be4527f7b6c6e61048584929cd9a875501f9df467772fa33ac2068c98274','0011497c9a01b92efb56a73117a39747af1a6f50dc71d3ffdf06198979b6357a','8b14bddf172f74002d8841e774357421d1032aeb92ddabca60931bfff88d5d0d'),'Expected stock 2.0.1, 2.1.0 or 2.2.0. No changes made.')
+    require(hashlib.sha256(BIN.read_bytes()).hexdigest() in ('8824be4527f7b6c6e61048584929cd9a875501f9df467772fa33ac2068c98274','0011497c9a01b92efb56a73117a39747af1a6f50dc71d3ffdf06198979b6357a','8b14bddf172f74002d8841e774357421d1032aeb92ddabca60931bfff88d5d0d','5a2c9a87c75b410edb7cb86559630ab1b9c2aead06e9bc91719518a01e5730c1'),'Expected stock 2.0.1, 2.1.0, 2.2.0 or 2.3.0. No changes made.')
     verify()
     saved=backup()
     refresh=iran and active(BASE)
@@ -1625,7 +1648,7 @@ def main():
         return
     if cmd in ('-h','--help','help'):
         print(__doc__)
-        print('setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | client-port | tools | proxy | proxy-mode auto|wg|gre|off | proxy-test | hooks | audit | mode wg|gre|auto|off | enable | disable | backup')
+        print('setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | client-port | tools | proxy | proxy-mode auto|wg|gre|off | proxy-test | hooks | hooks-managed origin|edge|disable | audit | mode wg|gre|auto|off | enable | disable | backup')
         return
     if cmd=='_serve':
         require(os.geteuid()!=0,'Worker requires an unprivileged user')
@@ -1654,7 +1677,7 @@ def main():
     if cmd=='setup': return launch()
     if cmd=='install': return install()
     context(json.loads((D/'config').read_text()))
-    ops={'proxy-mode':lambda:set_proxy_mode(sys.argv[2] if len(sys.argv)==3 else ''),'tools':tools_menu,'proxy':proxy_menu,'proxy-test':proxy_test,'hooks':hooks,'audit':audit,'_health':health,'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
+    ops={'proxy-mode':lambda:set_proxy_mode(sys.argv[2] if len(sys.argv)==3 else ''),'tools':tools_menu,'proxy':proxy_menu,'proxy-test':proxy_test,'hooks':hooks,'hooks-managed':dedicated_hooks,'audit':audit,'_health':health,'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
     require(cmd in ops,'See dualpath help')
     ops[cmd]()
 

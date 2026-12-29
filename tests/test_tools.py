@@ -55,7 +55,8 @@ async def loopback():
         exit_task=asyncio.create_task(d.worker(dict(proxy=True,hooks=True)))
         while ('127.0.0.1',19443) not in listeners: await asyncio.sleep(.001)
         d.iran=True
-        entry_task=asyncio.create_task(d.worker(dict(proxy=True,hooks=18080,dashboard='password')))
+        settings=dict(proxy=True,hooks=18080,dashboard='password')
+        entry_task=asyncio.create_task(d.worker(settings))
         while ('127.0.0.1',18787) not in listeners: await asyncio.sleep(.001)
         try:
             data=b'CONNECT github.com:443 HTTP/1.1\r\n\r\nhello'
@@ -66,6 +67,14 @@ async def loopback():
             d.put(d.VIEW,json.dumps(dict(active='gre',mode='auto')))
             payload=b'POST /hooks/gitlab HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc'
             assert await exchange(19443,payload)==payload
+            d.put(d.VIEW,json.dumps(dict(active='off',mode='off',proxy_mode='auto')))
+            d.iran=False  # peer_link runs on the exit host
+            try: assert await exchange(19443,payload)==b''
+            except ConnectionResetError: pass
+            settings['independent_hooks']=True
+            listeners.pop(('127.0.0.2',19444)).close()
+            assert await exchange(19443,payload)==payload
+            d.iran=True
             assert b'401 Unauthorized' in await exchange(18787,b'GET / HTTP/1.1\r\n\r\n')
             auth=base64.b64encode(b'admin:password')
             assert b'200 OK' in await exchange(18787,b'GET / HTTP/1.1\r\nAuthorization: Basic '+auth+b'\r\n\r\n')

@@ -1,15 +1,17 @@
-# DualPath v2.3.0
+# DualPath v2.4.0
 
 در این نسخه می‌توانید پراکسی را بدون انتقال پورت فعال کنید. برای نصب جدید در فهرست پورت‌ها `none` وارد کنید.
 
 ## تغییرات
+
+وب‌هوک مدیریت‌شدهٔ HiDeploy اکنون با انتقال عمومی پورت خاموش هم کار می‌کند. ابتدا DualPath را روی هر دو سرور ارتقا دهید. HiDeploy مسیر اختصاصی را با فرمان‌های `dualpath hooks-managed origin` در ایران و `dualpath hooks-managed edge` در خارج فعال می‌کند. برای توقف مستقل این مسیر روی هر دو میزبان از `dualpath hooks-managed disable` استفاده کنید.
 
 - انتخاب مستقل مسیر پراکسی با `sudo dualpath proxy-mode auto` روی ایران و سنجش TLS هر دو مسیر
 - پشتیبانی اختیاری از یک کانتینر با IP ثابت روی bridge اختصاصی
 - تعریف دامنه‌های مستثنا برای APT و سرویس‌های systemd
 - جلوگیری از توقف پراکسی هنگام وجود وابستگی‌های مدیریت‌شده
 
-## ارتقا از نسخه‌های 2.0.1، 2.1.0 و 2.2.0
+## ارتقا از نسخه‌های 2.0.1، 2.1.0، 2.2.0 و 2.3.0
 
 اگر نسخهٔ اصلی و بدون تغییر DualPath را دارید، فایل `dualpath.py` را از بخش **Assets** همین انتشار دریافت و به هر دو سرور منتقل کنید. در پوشهٔ فایل، ابتدا روی **سرور خارج** و سپس روی **سرور ایران** اجرا کنید.
 
@@ -25,10 +27,10 @@ sudo dualpath status
 
 فایل `install.sh` را از بخش **Assets** دریافت و روی هر دو سرور با `sudo bash install.sh` اجرا کنید. از سرور خارج شروع کنید و هر دو نشست SSH را تا پایان جفت‌سازی باز نگه دارید.
 
-اگر مخزن عمومی است، می‌توانید نسخهٔ 2.3.0 را مستقیماً نصب کنید.
+اگر مخزن عمومی است، می‌توانید نسخهٔ 2.4.0 را مستقیماً نصب کنید.
 
 ```bash
-curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/hesami/gre-tunnel/releases/download/v2.3.0/install.sh | sudo bash
+curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/hesami/gre-tunnel/releases/download/v2.4.0/install.sh | sudo bash
 ```
 
 اگر از `gre-manager.sh` استفاده می‌کنید، DualPath به‌صورت جداگانه نصب می‌شود. پورت‌ها و تنظیمات پراکسی قبلی خودکار منتقل نمی‌شوند.
@@ -41,4 +43,4 @@ curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/hesami/gre
 
 تنظیم پراکسی GitLab Runner روی خود سرویس اعمال می‌شود. کانتینرهای اجرای job به تنظیم شبکهٔ جداگانه نیاز دارند. برای بات تلگرام هم اگر کتابخانهٔ برنامه از متغیرهای محیطی پراکسی استفاده نمی‌کند، نشانی `http://127.0.0.1:13128` را در تنظیمات برنامه وارد کنید.
 
-[راهنمای گام‌به‌گام راه‌اندازی سرویس‌ها و نمونهٔ تنظیمات Nginx](https://github.com/hesami/gre-tunnel/blob/v2.3.0/docs/SERVICES.fa.md)
+[راهنمای گام‌به‌گام راه‌اندازی سرویس‌ها و نمونهٔ تنظیمات Nginx](https://github.com/hesami/gre-tunnel/blob/v2.4.0/docs/SERVICES.fa.md)
