@@ -46,8 +46,9 @@ def main():
     if not resume and left['paired']!=right['paired']: raise ValueError('Mixed setup. Check backups before continuing.')
     fresh=not left['paired']
     if fresh and not resume:
-        items=input('Application ports e.g. tcp/18443,udp/20000: ').lower().replace(' ','').split(',')
-        clients=[str(ipaddress.IPv4Network(x.strip())) for x in input('Allowed clients (IPv4 or CIDRs): ').split(',')]
+        items=input('Application ports or none, e.g. tcp/18443,udp/20000: ').lower().replace(' ','').split(',')
+        if items==['none']: items=[]
+        clients=[str(ipaddress.IPv4Network(x.strip())) for x in input('Allowed clients (IPv4 or CIDRs): ').split(',')] if items else []
         if '0.0.0.0/0' in clients: raise ValueError('Use explicit client addresses in SSH deployment.')
         e.update(items=items)
         i.update(items=items,clients=clients)

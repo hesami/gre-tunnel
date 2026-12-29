@@ -60,6 +60,10 @@ async def loopback():
         try:
             data=b'CONNECT github.com:443 HTTP/1.1\r\n\r\nhello'
             assert await exchange(13128,data)==b'HTTP/1.1 200 Connection Established\r\n\r\nhello'
+            d.put(d.VIEW,json.dumps(dict(active='off',mode='off',proxy_mode='auto')))
+            listeners.pop(('127.0.0.2',13129)).close()
+            assert await exchange(13128,data)==b'HTTP/1.1 200 Connection Established\r\n\r\nhello'
+            d.put(d.VIEW,json.dumps(dict(active='gre',mode='auto')))
             payload=b'POST /hooks/gitlab HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc'
             assert await exchange(19443,payload)==payload
             assert b'401 Unauthorized' in await exchange(18787,b'GET / HTTP/1.1\r\n\r\n')
@@ -82,6 +86,12 @@ with tempfile.TemporaryDirectory() as tmp:
     d.run=lambda *a,**kw:''
     rows=d.make_rows(['tcp/8000:8100'],['192.0.2.10/32'])
     assert len(rows)==101
+    assert d.ports(d.format_rows(d.make_rows(['none'],[])))==[]
+    refused(d.ports,'')
+    assert 'Proxy::example.com "DIRECT"' in d.managed_file('apt','example.com')[1]
+    refused(d.managed_file,'apt','bad;host')
+    assert '::1,example.com' in d.managed_file('docker.service','example.com')[1]
+    d.RUN=d.D
     refused(d.make_rows,['udp/51870:51872'],['192.0.2.10/32'])
     d.put(d.D/'worker.json',json.dumps(dict(proxy=True,uids=[0,1000],hooks=18080)))
     policy=d.rules(rows[:1])
@@ -91,7 +101,12 @@ with tempfile.TemporaryDirectory() as tmp:
     d.run=lambda *a,**kw:'loaded' if 'LoadState' in a else ''
     d.active=lambda unit: unit==d.WORKER
     d.service=lambda *args:None
+    d.put(d.D/'mode','off')
+    d.set_proxy_mode('auto')
+    assert json.loads(d.text(d.VIEW))['proxy_mode']=='auto'
     d.integrate('gitlab-runner.service',True)
+    refused(d.set_proxy_mode,'off')
+    refused(d.stop)
     file,_=d.managed_file('gitlab-runner.service')
     assert 'HTTPS_PROXY='+d.PROXY in d.text(file)
     d.integrate('gitlab-runner.service',False)
