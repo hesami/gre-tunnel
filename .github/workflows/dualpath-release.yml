@@ -1,4 +1,4 @@
-name: DualPath release
+name: HiTunnel release
 on:
   push:
     tags: ['v*.*.*']
@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    if: github.repository == 'hesami/gre-tunnel' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    if: github.repository == 'hesami/hitunnel' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -42,5 +42,5 @@ jobs:
             fi
             gh release upload "$tag" "${assets[@]}"
           else
-            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "DualPath $tag" --notes-file RELEASE.md
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "HiTunnel $tag" --notes-file RELEASE.md
           fi

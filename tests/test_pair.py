@@ -74,6 +74,7 @@ with tempfile.TemporaryDirectory() as tmp, patch('sys.stdin',Out()):
     with patch('builtins.input',return_value='y'),patch.object(Path,'exists',lambda p: True if str(p)=='/run/systemd/system' else exists(p)),patch.object(d.shutil,'which',return_value='fake'),patch.object(d.sp,'run'),patch.object(d,'text',side_effect=lambda p:'ID=ubuntu' if str(p)=='/etc/os-release' else p.read_text().strip() if p.exists() else ''):
         d.install()
         assert d.BIN.read_bytes()==Path('dualpath.py').read_bytes()
+        assert d.BIN.with_name("hitunnel").resolve()==d.BIN
         assert (d.UNIT/d.MON).exists()
         assert (d.UNIT/d.BASE).exists()
         assert d.LOCAL.read_text().count('dualpath.conf r,')==1

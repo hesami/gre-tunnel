@@ -25,13 +25,13 @@ def remote(host,args):
     if result.returncode or not rows or not rows[-1].startswith('DP-RESULT '):
         msg=result.stderr.decode(errors='replace').splitlines()
         for line in msg[-5:]:
-            if re.match(r'^(DualPath:|ssh:|sudo:|E:|Host key verification failed|Permission denied)',line):
+            if re.match(r'^(DualPath:|HiTunnel:|ssh:|sudo:|E:|Host key verification failed|Permission denied)',line):
                 print(line[:300])
         raise RuntimeError('Failed on '+host+'. Check key-based SSH, known_hosts, sudo -n and the server logs.')
     return json.loads(rows[-1][10:])
 
 def main():
-    print('DualPath | SSH deployment | no SSH passwords are collected')
+    print('HiTunnel | SSH deployment | no SSH passwords are collected')
     exit_host=input('Exit SSH alias or root@IP: ').strip()
     iran_host=input('Iran SSH alias or root@IP: ').strip()
     ext=str(ipaddress.IPv4Address(input('Exit public IPv4: ').strip()))
@@ -57,7 +57,7 @@ def main():
         if left['pub']!=right['peer'] or right['pub']!=left['peer'] or left['ports']!=right['ports']:
             raise ValueError('Existing peer keys or application ports do not match.')
         print('Upgrade existing pair. Preserve keys, mode, ports and allowed IPs.')
-    print('Dedicated strongSwan required. Install packages, configure AppArmor and firewall, enable forwarding on Iran if needed, start/restart both servers’ DualPath services and enable boot.')
+    print('Dedicated strongSwan required. Install packages, configure AppArmor and firewall, enable forwarding on Iran if needed, start/restart both servers’ HiTunnel services and enable boot.')
     if input('Type INSTALL to proceed: ').strip()!='INSTALL': return
     if not resume:
         left=remote(exit_host,dict(e,step='prepare',fresh=fresh))

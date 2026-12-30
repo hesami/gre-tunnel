@@ -1,24 +1,28 @@
-# GRE Tunnel · DualPath 2.4.0
+# HiTunnel 3.0.0
+
+## نسخه 3.0.0
+
+برای ارتقای DualPath 2.4.0 از همین مخزن روی هر دو سرور دستور `sudo python3 -I dualpath.py live-upgrade` را اجرا کنید. سپس با `sudo hitunnel status` وضعیت را ببینید. این ارتقا سرویس‌ها را دوباره راه‌اندازی نمی‌کند. نام داخلی سرویس‌ها، مسیر تنظیمات و فرمان `dualpath` برای سازگاری با HiDeploy حفظ شده‌اند. برای به‌روزرسانی‌های بعدی از `sudo hitunnel update` استفاده کنید.
 
 ## نسخه 2.4.0
 
-وب‌هوک مدیریت‌شدهٔ HiDeploy اکنون با انتقال عمومی پورت خاموش هم کار می‌کند. ابتدا DualPath را روی هر دو سرور ارتقا دهید. HiDeploy مسیر اختصاصی را با فرمان‌های `dualpath hooks-managed origin` در ایران و `dualpath hooks-managed edge` در خارج فعال می‌کند. برای توقف مستقل این مسیر روی هر دو میزبان از `dualpath hooks-managed disable` استفاده کنید.
+وب‌هوک مدیریت‌شدهٔ HiDeploy اکنون با انتقال عمومی پورت خاموش هم کار می‌کند. ابتدا HiTunnel را روی هر دو سرور ارتقا دهید. HiDeploy مسیر اختصاصی را با فرمان‌های `hitunnel hooks-managed origin` در ایران و `hitunnel hooks-managed edge` در خارج فعال می‌کند. برای توقف مستقل این مسیر روی هر دو میزبان از `hitunnel hooks-managed disable` استفاده کنید.
 
 ## نسخه 2.3.0
 
-انتخاب مسیر پراکسی از انتقال پورت جدا شده است. برای ارتقای نسخهٔ اصلی 2.2.0 ابتدا در خارج و سپس در ایران `sudo python3 -I dualpath.py live-upgrade` را اجرا کنید. از تنظیمات نسخهٔ قبلی نسخهٔ پشتیبان گرفته می‌شود. پراکسی هنگام راه‌اندازی مجدد ممکن است اتصال‌های فعال را قطع کند. روی ایران `sudo dualpath proxy-mode auto` را اجرا کنید. برای بررسی نتیجه [راهنمای سرویس‌ها](docs/SERVICES.fa.md) را ببینید.
+انتخاب مسیر پراکسی از انتقال پورت جدا شده است. برای ارتقای نسخهٔ اصلی 2.2.0 ابتدا در خارج و سپس در ایران `sudo python3 -I dualpath.py live-upgrade` را اجرا کنید. از تنظیمات نسخهٔ قبلی نسخهٔ پشتیبان گرفته می‌شود. پراکسی هنگام راه‌اندازی مجدد ممکن است اتصال‌های فعال را قطع کند. روی ایران `sudo hitunnel proxy-mode auto` را اجرا کنید. برای بررسی نتیجه [راهنمای سرویس‌ها](docs/SERVICES.fa.md) را ببینید.
 
 ## نسخه 2.2.0
 
-پراکسی خروجی برای Telegram Bot API، Git، GitLab Runner، APT و Docker و مسیر برگشت وب‌هوک اضافه شده‌اند. در هر دو سمت با `sudo dualpath proxy` و `sudo dualpath hooks` فعال می‌شوند. برای داشبورد، Watchdog، DDNS و تنظیمات انتقال دستور `sudo dualpath tools` را اجرا کنید.
+پراکسی خروجی برای Telegram Bot API، Git، GitLab Runner، APT و Docker و مسیر برگشت وب‌هوک اضافه شده‌اند. در هر دو سمت با `sudo hitunnel proxy` و `sudo hitunnel hooks` فعال می‌شوند. برای داشبورد، Watchdog، DDNS و تنظیمات انتقال دستور `sudo hitunnel tools` را اجرا کنید.
 
 [راهنمای راه‌اندازی و تست سرویس‌ها](docs/SERVICES.fa.md)
 
 برای ارتقای مستقیم از 2.0.1 یا 2.1.0 اصلی، فایل dualpath.py نسخهٔ جدید را ابتدا در خارج و سپس در ایران با `sudo python3 -I dualpath.py live-upgrade` اجرا کنید. فعال‌سازی سرویس‌های اختیاری می‌تواند با تأیید شما وقفهٔ کوتاه ایجاد کند.
 
-در ایران از `sudo dualpath client-port` برای تغییر IP یک پورت و از `sudo dualpath clients` برای همه استفاده کنید. فهرست جدید جایگزین قبلی می‌شود. تنظیم پورت‌های جدید همچنان مستلزم راه‌اندازی مجدد است. قوانین دسترسی و NAT در دو مرحله اعمال می‌شوند. اگر تغییر IP خطا داد، وضعیت و قوانین را بررسی کنید. تغییر IP اینترنت به صورت خودکار تشخیص داده نمی‌شود.
+در ایران از `sudo hitunnel client-port` برای تغییر IP یک پورت و از `sudo hitunnel clients` برای همه استفاده کنید. فهرست جدید جایگزین قبلی می‌شود. تنظیم پورت‌های جدید همچنان مستلزم راه‌اندازی مجدد است. قوانین دسترسی و NAT در دو مرحله اعمال می‌شوند. اگر تغییر IP خطا داد، وضعیت و قوانین را بررسی کنید. تغییر IP اینترنت به صورت خودکار تشخیص داده نمی‌شود.
 
-راه‌اندازی سرویس اصلی در ایران مانیتور را هم درخواست می‌کند. هنگام توقف، برنامه خاتمهٔ اجباری نشست اختصاصی dualpath را درخواست می‌کند و در شروع برای آزاد شدن شناسه تا ۱۲ ثانیه صبر می‌کند. تداخل ماندگار همچنان موجب توقف راه‌اندازی خواهد شد.
+راه‌اندازی سرویس اصلی در ایران مانیتور را هم درخواست می‌کند. هنگام توقف، برنامه خاتمهٔ اجباری نشست اختصاصی hitunnel را درخواست می‌کند و در شروع برای آزاد شدن شناسه تا ۱۲ ثانیه صبر می‌کند. تداخل ماندگار همچنان موجب توقف راه‌اندازی خواهد شد.
 
 
 مدیریت دو مسیر WireGuard و GRE روی IPsec بین یک سرور ورودی ایران و یک سرور خروجی خارج. کلاینت به پورت سرور ایران وصل می‌شود. سرویس مقصد روی همان پورت در سرور خارج پاسخ می‌دهد. هر دو مسیر مستقل‌اند و تصمیم‌گیری برای اتصال‌های جدید در ایران انجام می‌شود.
@@ -30,25 +34,25 @@
 در Ubuntu با Git و Python 3، ابتدا روی سرور خارج و سپس ایران اجرا کنید. این روش به GitHub Actions یا انتشار Release وابسته نیست. اگر مخزن خصوصی است، از سیستم دارای دسترسی فایل `dist/install.sh` را پس از اجرای `bash tools/check.sh` به هر دو سرور منتقل کنید.
 
 ```bash
-git clone --depth 1 --branch main https://github.com/hesami/gre-tunnel.git &&
-cd gre-tunnel &&
+git clone --depth 1 --branch main https://github.com/hesami/hitunnel.git &&
+cd hitunnel &&
 bash install.sh --check &&
 sudo bash install.sh
 ```
 
-برای نصب صرفاً به‌عنوان پراکسی، در مرحلهٔ انتخاب پورت خارج `none` وارد کنید. پس از جفت‌سازی ابتدا در خارج و بعد در ایران با `sudo dualpath proxy` پراکسی را فعال کنید. در ایران پس از خروج از منو `sudo dualpath proxy-mode auto` و `sudo dualpath proxy-test` را اجرا کنید. دسترسی کاربران و سرویس‌ها را طبق [راهنمای سرویس‌ها](docs/SERVICES.fa.md) تنظیم کنید.
+برای نصب صرفاً به‌عنوان پراکسی، در مرحلهٔ انتخاب پورت خارج `none` وارد کنید. پس از جفت‌سازی ابتدا در خارج و بعد در ایران با `sudo hitunnel proxy` پراکسی را فعال کنید. در ایران پس از خروج از منو `sudo hitunnel proxy-mode auto` و `sudo hitunnel proxy-test` را اجرا کنید. دسترسی کاربران و سرویس‌ها را طبق [راهنمای سرویس‌ها](docs/SERVICES.fa.md) تنظیم کنید.
 
 ## نصب از آخرین Release منتشرشده
 
 بعد از انتشار نسخهٔ عمومی، همین دستور را اول روی سرور **خارج** و سپس روی سرور **ایران** در دو نشست SSH مستقیم اجرا کنید.
 
 ```bash
-curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/hesami/gre-tunnel/releases/latest/download/install.sh | sudo bash
+curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/hesami/hitunnel/releases/latest/download/install.sh | sudo bash
 ```
 
 این دستور برنامهٔ همان Release را با دسترسی root اجرا می‌کند. پیش از اجرا کد و منبع را بررسی کنید. در نشست root که sudo نصب نیست، در انتها از `| bash` استفاده کنید. برای مخزن خصوصی یا نصب از روی فایل، از راهنمای [انتشار](docs/PUBLISH.fa.md) استفاده کنید.
 
-**اگر DualPath آزمایشی یا 1.0 از قبل نصب است**، نقش، کلیدها، فهرست دسترسی، پورت‌ها و حالت قبلی حفظ می‌شوند. روی هر ماشین با y تأیید کنید. برنامه پیش از تغییرات نسخه پشتیبان می‌گیرد، سرویس‌های مربوط را راه‌اندازی مجدد می‌کند و اجرای خودکار را فعال می‌کند. وقفهٔ کوتاه محتمل است. اگر برخلاف انتظار نقش یا کد جفت‌سازی پرسید، با Ctrl+C متوقف کنید و مسیر /etc/dualpath/config را بررسی کنید.
+**اگر HiTunnel آزمایشی یا 1.0 از قبل نصب است**، نقش، کلیدها، فهرست دسترسی، پورت‌ها و حالت قبلی حفظ می‌شوند. روی هر ماشین با y تأیید کنید. برنامه پیش از تغییرات نسخه پشتیبان می‌گیرد، سرویس‌های مربوط را راه‌اندازی مجدد می‌کند و اجرای خودکار را فعال می‌کند. وقفهٔ کوتاه محتمل است. اگر برخلاف انتظار نقش یا کد جفت‌سازی پرسید، با Ctrl+C متوقف کنید و مسیر /etc/dualpath/config را بررسی کنید.
 
 **اگر فقط gre-manager.sh دارید**، این یک نصب جدید در کنار آن است. فایل قدیمی، سرویس gre1 و تنظیمات پروکسی حذف یا منتقل نمی‌شوند. از پورت آزمایشی آزاد استفاده کنید. نسخه جدید وابستگی به نصب قبلی ندارد.
 
@@ -58,9 +62,9 @@ curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/hesami/gre
 
 ۲. در ایران گزینهٔ `2` را بزنید و کد خارج را وارد کنید. اگر پورت انتخاب کرده‌اید، IP واقعی اینترنت شخصی یا فهرست CIDR را با ویرگول وارد کنید. آدرس‌های نمایش‌داده‌شده را تأیید کنید. در صورت غیرفعال بودن forwarding، اثر آن روی مسیریابی را بررسی کنید. کد برگشتی ایران محرمانه است.
 
-۳. کد محرمانه را فقط در همان پنجرهٔ خارج Paste کنید. نمایش داده نمی‌شود. هر دو نصب‌کننده راه‌اندازی و فعال‌سازی سرویس‌ها را انجام می‌دهند. کد را به شخص دیگری ندهید و کلیپ‌بورد را پاک کنید. اگر پنجره بسته شد، از `sudo dualpath code` روی ایران برای نمایش مجدد کد و از `sudo dualpath finish`، `sudo dualpath start` و `sudo dualpath enable` در خارج استفاده کنید.
+۳. کد محرمانه را فقط در همان پنجرهٔ خارج Paste کنید. نمایش داده نمی‌شود. هر دو نصب‌کننده راه‌اندازی و فعال‌سازی سرویس‌ها را انجام می‌دهند. کد را به شخص دیگری ندهید و کلیپ‌بورد را پاک کنید. اگر پنجره بسته شد، از `sudo hitunnel code` روی ایران برای نمایش مجدد کد و از `sudo hitunnel finish`، `sudo hitunnel start` و `sudo hitunnel enable` در خارج استفاده کنید.
 
-۴. پس از آماده شدن هر دو، در ایران `sudo dualpath test` را بزنید و با کلاینت واقعی آزمایش کنید. ایجاد ورودی برنامه مثل Xray بر عهدهٔ مدیر سرویس است.
+۴. پس از آماده شدن هر دو، در ایران `sudo hitunnel test` را بزنید و با کلاینت واقعی آزمایش کنید. ایجاد ورودی برنامه مثل Xray بر عهدهٔ مدیر سرویس است.
 
 ### نصب از کامپیوتر بدون انتقال دستی کدها
 
@@ -75,12 +79,12 @@ py -3 -I deploy.py
 ## مدیریت
 
 ```bash
-sudo dualpath
+sudo hitunnel
 ```
 
 منوی اصلی تک‌ستونه است. گزینهٔ ۱ وضعیت و آزمایش، ۲ کنترل سرویس و ۳ تنظیم پورت‌ها را باز می‌کند. انتخاب مسیر فقط در ایران نمایش داده می‌شود. با ۰ برگردید یا از صفحهٔ اصلی خارج شوید.
 
-به‌روزرسانی را از منوی هر دو سمت با گزینهٔ Update from GitHub یا با `sudo dualpath update`، اول خارج سپس ایران انجام دهید. آپدیت روی یک سرور به دیگری دسترسی ندارد. با SSH کلیدمحور می‌توانید از نسخهٔ جدید مخزن `deploy.py` را برای هر دو اجرا کنید.
+به‌روزرسانی را از منوی هر دو سمت با گزینهٔ Update from GitHub یا با `sudo hitunnel update`، اول خارج سپس ایران انجام دهید. آپدیت روی یک سرور به دیگری دسترسی ندارد. با SSH کلیدمحور می‌توانید از نسخهٔ جدید مخزن `deploy.py` را برای هر دو اجرا کنید.
 
 ## پیش‌نیازها و حدود پشتیبانی
 
@@ -92,11 +96,11 @@ sudo dualpath
 
 ### Managed HiDeploy webhook relay
 
-Pair both hosts first. HiDeploy calls `dualpath hooks-managed origin` on Iran
-(loopback backend 19445) and `dualpath hooks-managed edge` on Turkey
+Pair both hosts first. HiDeploy calls `hitunnel hooks-managed origin` on Iran
+(loopback backend 19445) and `hitunnel hooks-managed edge` on Turkey
 (root-only loopback 19443). Initial activation briefly restarts the local tunnel.
 Unlike interactive hooks, this explicit service remains active when public port
 forwarding is off. Only the peer can reach TCP 19444 over WireGuard or GRE/IPsec.
 A failed WireGuard connection falls back to GRE. Requests already sent are never
-replayed. Disable the relay explicitly with `dualpath hooks-managed disable`
+replayed. Disable the relay explicitly with `hitunnel hooks-managed disable`
 on each host. Never expose the loopback ports or forward them publicly.

@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""DualPath 2 | Ubuntu IPv4 | python3 -I dualpath.py setup
+"""HiTunnel 3 | Ubuntu IPv4 | python3 -I dualpath.py setup
 Run on the exit host first, then Iran. Requires an exclusive
 charon-systemd instance. Do not send pairing codes or private files to others.
 """
@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='2.4.0'
+VERSION='3.0.0'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -388,7 +388,7 @@ def setup():
         for proto,p,src in rows:
             require(not run('ss','-H','-ln'+('t' if proto=='tcp' else 'u'),'sport','=',':'+str(p)),'Local listener on port '+str(p))
         if changing:
-            require(text(D/'forward-consent')=='yes','IPv4 forwarding disabled. Run dualpath install on Iran.')
+            require(text(D/'forward-consent')=='yes','IPv4 forwarding disabled. Run hitunnel install on Iran.')
         ipt('nat','-N','DP_PICK')
     policy=rules(rows)
     if changing:
@@ -496,7 +496,7 @@ def monitor():
             time.sleep(10)
 
 MAIN_UNIT="""[Unit]
-Description=DualPath IPv4 interfaces
+Description=HiTunnel IPv4 interfaces
 After=network-online.target strongswan.service gre-manager.service docker.service ufw.service
 Wants=network-online.target
 Requires=strongswan.service
@@ -514,7 +514,7 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target"""
 MON_UNIT="""[Unit]
-Description=DualPath new-flow selector
+Description=HiTunnel new-flow selector
 Requires=dualpath.service
 After=dualpath.service
 PartOf=dualpath.service
@@ -617,6 +617,7 @@ def install(batch=None):
     compile(source,str(BIN),'exec')
     BIN.parent.mkdir(parents=True,exist_ok=True)
     put(BIN,source,0o755)
+    ensure_command()
     put(UNIT/BASE,MAIN_UNIT.replace('[Unit]','[Unit]\nWants=dualpath-monitor.service') if iran else MAIN_UNIT,0o644)
     put(UNIT/MON,MON_UNIT,0o644)
     service('daemon-reload')
@@ -629,16 +630,16 @@ def install(batch=None):
         token()
     if 'setup' in sys.argv: return
     if not iran and not SW.exists():
-        print('Install on Iran next. Then run dualpath finish here.')
+        print('Install on Iran next. Then run hitunnel finish here.')
     elif iran and not existing:
-        print('Run dualpath finish on Outside, then dualpath start on Outside and Iran in order.')
+        print('Run hitunnel finish on Outside, then hitunnel start on Outside and Iran in order.')
     else:
-        print('Use dualpath menu. Existing services adopt updated code on next restart.')
-        if iran: print('To repeat secret return code: dualpath code')
+        print('Use hitunnel menu. Existing services adopt updated code on next restart.')
+        if iran: print('To repeat secret return code: hitunnel code')
     print('Backup:',dest)
 
 def status():
-    print('DualPath',VERSION,c['ROLE'],'| service:',run('systemctl','is-active',BASE,check=False))
+    print('HiTunnel',VERSION,c['ROLE'],'| service:',run('systemctl','is-active',BASE,check=False))
     print('Ports:',text(D/'ports') if iran else text(D/'ports').splitlines())
     if iran:
         print('Proxy mode:',proxy_mode() if options().get('proxy') else 'disabled')
@@ -657,10 +658,10 @@ def start(restart=False):
     verify()
     service('restart' if restart else 'start',BASE)
     if iran: service('start',MON)
-    print('Started. Check dualpath status after 20 seconds.')
+    print('Started. Check hitunnel status after 20 seconds.')
 
 def stop():
-    require(not integrations() and not options().get('bridge'),'Remove managed proxy integrations and bridge before stopping DualPath')
+    require(not integrations() and not options().get('bridge'),'Remove managed proxy integrations and bridge before stopping HiTunnel')
     if iran: service('stop',MON)
     service('stop',BASE)
     if (RUN/'owned').exists(): run(str(BIN),'down',timeout=130)
@@ -748,7 +749,7 @@ def edit(acl=False):
         items=input('Complete replacement list, tcp/18443,udp/20000 or none: ').lower().replace(' ','').split(',')
     new=make_rows(items,get_sources() if iran and items!=['none'] else ['192.0.2.25/32'])
     print('New rules (Iran enforces client addresses):\n'+format_rows(new))
-    require(yes('Save and restart DualPath if active? Brief interruption possible.'),'Canceled')
+    require(yes('Save and restart HiTunnel if active? Brief interruption possible.'),'Canceled')
     previous=text(D/'ports')
     backup()
     running=active(BASE)
@@ -787,7 +788,7 @@ def diagnose():
         if iran: print('Pilot score (lower is better, None = unavailable):',measure(k,rows))
     print('No bandwidth test performed.')
 
-REPO='hesami/gre-tunnel'
+REPO='hesami/hitunnel'
 RELEASES='https://github.com/'+REPO+'/releases/'
 def semver(s):
     require(isinstance(s,str) and re.fullmatch(r'(0|[1-9][0-9]{0,6})\.(0|[1-9][0-9]{0,6})\.(0|[1-9][0-9]{0,6})',s),'Expected X.Y.Z version')
@@ -828,6 +829,7 @@ def apply_update():
     apparmor()
     exclusive()
     put(BIN,Path(__file__).read_text(),0o755)
+    ensure_command()
     put(UNIT/BASE,MAIN_UNIT.replace('[Unit]','[Unit]\nWants=dualpath-monitor.service') if iran else MAIN_UNIT,0o644)
     put(UNIT/MON,MON_UNIT,0o644)
     service('daemon-reload')
@@ -860,7 +862,7 @@ def update():
         service('daemon-reload')
         resume()
         raise
-    print('Updated to',version,'| run dualpath to open the new menu.')
+    print('Updated to',version,'| run hitunnel to open the new menu.')
     raise SystemExit(0)
 
 def wait_monitor():
@@ -882,7 +884,7 @@ def launch():
     start(active(BASE))
     if iran: wait_monitor()
     boot(True)
-    print('Services enabled for boot. Run dualpath to manage this host.')
+    print('Services enabled for boot. Run hitunnel to manage this host.')
     status()
 
 def view_log():
@@ -901,7 +903,7 @@ def screen(title):
     print(color('='*width))
 
 def home():
-    screen('DualPath Manager  v'+VERSION)
+    screen('HiTunnel Manager  v'+VERSION)
     state=run('systemctl','is-active',BASE,check=False) or 'unknown'
     auto=run('systemctl','is-enabled',BASE,check=False)=='enabled'
     print(' Role       '+color('Iran' if iran else 'Outside'))
@@ -966,7 +968,7 @@ HEALTH='dualpath-health.service'
 VIEW=Path('/run/dualpath-view')
 PROXY='http://127.0.0.1:13128'
 WORKER_UNIT="""[Unit]
-Description=DualPath private relays and dashboard
+Description=HiTunnel private relays and dashboard
 After=dualpath.service
 Requires=dualpath.service
 PartOf=dualpath.service
@@ -986,13 +988,13 @@ RestrictAddressFamilies=AF_INET AF_UNIX
 [Install]
 WantedBy=dualpath.service"""
 HEALTH_UNIT="""[Unit]
-Description=DualPath periodic health and DNS checks
+Description=HiTunnel periodic health and DNS checks
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/dualpath _health
 TimeoutStartSec=240"""
 TIMER_UNIT="""[Unit]
-Description=DualPath maintenance
+Description=HiTunnel maintenance
 [Timer]
 OnBootSec=90
 OnUnitActiveSec=60
@@ -1172,10 +1174,10 @@ async def worker(opt):
                     import html
                     state=html.escape(json.dumps(json.loads(text(VIEW) or '{}'),indent=2))
                     payload=('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="15">'
-                             '<title>DualPath</title><style>body{background:#102333;color:#bef5ee;font:16px monospace;margin:5%}</style>'
-                             '<h1>DualPath</h1><p>Read only / refresh 15s</p><pre>'+state+'</pre>').encode()
+                             '<title>HiTunnel</title><style>body{background:#102333;color:#bef5ee;font:16px monospace;margin:5%}</style>'
+                             '<h1>HiTunnel</h1><p>Read only / refresh 15s</p><pre>'+state+'</pre>').encode()
                     writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n'+payload)
-                else: writer.write(b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="DualPath"\r\nConnection: close\r\n\r\n')
+                else: writer.write(b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="HiTunnel"\r\nConnection: close\r\n\r\n')
                 await writer.drain()
                 return
             if kind=='exit':
@@ -1322,7 +1324,7 @@ def dedicated_hooks():
     if role=='disable':
         if opt.get('hooks'): configure_worker('hooks',False,dedicated=True)
         return
-    require((role=='origin')==iran,'Wrong DualPath role')
+    require((role=='origin')==iran,'Wrong HiTunnel role')
     port=19445 if iran else True
     if iran:
         with socket.create_connection(('127.0.0.1',port),3): pass
@@ -1358,7 +1360,7 @@ def require_proxy(uid):
     opt=options()
     require(iran and opt.get('proxy') and uid in opt['uids'],'Enable proxy and include this Linux user first')
     require(proxy_mode()!='off','Set proxy-mode auto first')
-    require(active(WORKER),'Start DualPath and its proxy first')
+    require(active(WORKER),'Start HiTunnel and its proxy first')
 
 def git_proxy(enable):
     import pwd
@@ -1577,7 +1579,7 @@ def audit():
     require(active(BASE),'Tunnel stopped')
     owned=json.loads(text(RUN/'owned'))
     for t,ch,v in rules(rows):
-        require([t,ch,v] in owned,'Firewall state differs, restart DualPath')
+        require([t,ch,v] in owned,'Firewall state differs, restart HiTunnel')
         ipt(t,'-C',ch,*v)
     print('Checked keys, permissions and firewall rules. IPsec installed:',installed())
     if iran and any(src=='0.0.0.0/0' for _,_,src in rows): print('Warning: unrestricted IPv4 clients')
@@ -1585,7 +1587,7 @@ def audit():
 
 def uninstall():
     require(not integrations() and not options().get('bridge'),'Remove bridge and managed Git and service proxy settings first')
-    require(input('Stop and remove DualPath, keeping backup and shared packages? Type REMOVE: ')=='REMOVE','Canceled')
+    require(input('Stop and remove HiTunnel, keeping backup and shared packages? Type REMOVE: ')=='REMOVE','Canceled')
     backup()
     if (UNIT/TIMER).exists(): service('disable','--now',TIMER)
     stop()
@@ -1594,9 +1596,11 @@ def uninstall():
     for unit in (WORKER,HEALTH,TIMER,MON,BASE): (UNIT/unit).unlink(missing_ok=True)
     service('daemon-reload')
     VIEW.unlink(missing_ok=True)
+    alias=BIN.with_name('hitunnel')
+    if alias.is_symlink() and Path(os.readlink(alias))==BIN: alias.unlink()
     BIN.unlink(missing_ok=True)
     shutil.rmtree(D)
-    print('Removed DualPath. Backups, shared packages and AppArmor local settings kept.')
+    print('Removed HiTunnel. Backups, shared packages and AppArmor local settings kept.')
     raise SystemExit(0)
 
 def tools_menu():
@@ -1610,9 +1614,23 @@ def tools_menu():
     page('Services and maintenance',items)
 
 
+def ensure_command():
+    alias=BIN.with_name('hitunnel')
+    if alias.is_symlink() and Path(os.readlink(alias))==BIN: return
+    require(not alias.exists() and not alias.is_symlink(),'Command hitunnel already exists')
+    alias.symlink_to(BIN)
+
 def live_upgrade():
     import hashlib
+    if hashlib.sha256(BIN.read_bytes()).hexdigest()=='4b396c7820a577b1e403ee97e4ed484d3fc9aab8a8f02389d4570b32bcc6618b':
+        verify()
+        backup()
+        ensure_command()
+        put(BIN,Path(__file__).read_text(),0o755)
+        print('HiTunnel',VERSION,'installed without restarting services.')
+        return
     if BIN.read_bytes()==Path(__file__).read_bytes():
+        ensure_command()
         print('Already installed.')
         return
     require(hashlib.sha256(BIN.read_bytes()).hexdigest() in ('8824be4527f7b6c6e61048584929cd9a875501f9df467772fa33ac2068c98274','0011497c9a01b92efb56a73117a39747af1a6f50dc71d3ffdf06198979b6357a','8b14bddf172f74002d8841e774357421d1032aeb92ddabca60931bfff88d5d0d','5a2c9a87c75b410edb7cb86559630ab1b9c2aead06e9bc91719518a01e5730c1'),'Expected stock 2.0.1, 2.1.0, 2.2.0 or 2.3.0. No changes made.')
@@ -1622,6 +1640,7 @@ def live_upgrade():
     refresh_worker=active(WORKER)
     try:
         put(BIN,Path(__file__).read_text(),0o755)
+        ensure_command()
         put(UNIT/BASE,MAIN_UNIT.replace('[Unit]','[Unit]\nWants=dualpath-monitor.service') if iran else MAIN_UNIT,0o644)
         service('daemon-reload')
         if refresh:
@@ -1639,12 +1658,12 @@ def live_upgrade():
         if refresh: service('restart',MON)
         if refresh_worker: service('restart',WORKER)
         raise
-    print('DualPath',VERSION,'installed. Tunnel interfaces preserved.')
+    print('HiTunnel',VERSION,'installed. Tunnel interfaces preserved.')
 
 def main():
     cmd=sys.argv[1] if len(sys.argv)>1 else ('menu' if Path(__file__).resolve()==BIN else 'install')
     if cmd in ('--version','version'):
-        print('DualPath',VERSION)
+        print('HiTunnel',VERSION)
         return
     if cmd in ('-h','--help','help'):
         print(__doc__)
@@ -1669,7 +1688,7 @@ def main():
     try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:
         if cmd=='_health': return
-        raise RuntimeError('Another DualPath operation is running. Close the other menu.')
+        raise RuntimeError('Another HiTunnel operation is running. Close the other menu.')
     if cmd=='live-upgrade':
         context(json.loads(text(D/'config')))
         return live_upgrade()
@@ -1678,11 +1697,11 @@ def main():
     if cmd=='install': return install()
     context(json.loads((D/'config').read_text()))
     ops={'proxy-mode':lambda:set_proxy_mode(sys.argv[2] if len(sys.argv)==3 else ''),'tools':tools_menu,'proxy':proxy_menu,'proxy-test':proxy_test,'hooks':hooks,'hooks-managed':dedicated_hooks,'audit':audit,'_health':health,'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
-    require(cmd in ops,'See dualpath help')
+    require(cmd in ops,'See hitunnel help')
     ops[cmd]()
 
 if __name__=='__main__':
     try: main()
     except (ValueError,RuntimeError,OSError,KeyError,sp.SubprocessError,EOFError,SyntaxError) as exc:
-        sys.exit('DualPath: '+str(exc))
+        sys.exit('HiTunnel: '+str(exc))
     except KeyboardInterrupt: sys.exit(130)

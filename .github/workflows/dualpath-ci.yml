@@ -1,4 +1,4 @@
-name: DualPath tests
+name: HiTunnel tests
 on:
   push:
     branches: [main]
