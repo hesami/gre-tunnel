@@ -11,4 +11,5 @@ dist/
 private
 psk
 dualpath-backups/
+hitunnel-backups/
 *.zip

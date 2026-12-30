@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='3.0.0'
+VERSION='3.1.0'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -21,7 +21,7 @@ MON='dualpath-monitor.service'
 NAMES=('wg','gre')
 DEV={'wg':'dp-wg','gre':'dp-gre'}
 MODES=('wg','gre','auto','off')
-BACK=Path('/root/dualpath-backups')
+BACK=Path('/var/backups/hitunnel')
 AA=Path('/etc/apparmor.d/usr.sbin.swanctl')
 LOCAL=AA.parent/'local'/AA.name
 FWD=Path('/proc/sys/net/ipv4/ip_forward')
@@ -497,7 +497,7 @@ def monitor():
 
 MAIN_UNIT="""[Unit]
 Description=HiTunnel IPv4 interfaces
-After=network-online.target strongswan.service gre-manager.service docker.service ufw.service
+After=network-online.target strongswan.service docker.service ufw.service
 Wants=network-online.target
 Requires=strongswan.service
 PartOf=strongswan.service
@@ -529,6 +529,7 @@ UMask=0077
 WantedBy=multi-user.target"""
 
 def backup():
+    BACK.mkdir(parents=True,mode=0o700,exist_ok=True)
     dest=BACK/(time.strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(3))
     dest.mkdir(parents=True,mode=0o700)
     for p in (BIN,UNIT/BASE,UNIT/MON,UNIT/WORKER,UNIT/HEALTH,UNIT/TIMER,LOCAL,D):
@@ -737,30 +738,64 @@ def apply_clients(old,new):
         service('start',MON)
     print('Updated. Reconnect the client. Tunnel interfaces preserved.')
 
-def edit(acl=False):
+def edit(acl=False,action='replace'):
     if acl: return change_clients()
     require(not (D/'ddns').exists(),'Disable DDNS first')
     rows=ports()
-    if acl:
-        require(iran,'Client IP rules are managed on Iran')
-        items=specs(rows)
+    current=specs(rows)
+    print('Current:',', '.join(current) or 'none')
+    print('Update both hosts. Add on Outside first. Remove on Iran first.')
+    saved=D/'disabled-ports'
+    disabled=parse(text(saved),'',set()) if text(saved) else []
+    if action=='restore':
+        choices=recent_snapshots()
+        require(choices,'No backups found')
+        for i,path in enumerate(choices,1): print(i,path.name)
+        n=int(input('Restore forwarding rules from backup number: '))
+        require(1<=n<=len(choices),'Invalid selection')
+        cfg=choices[n-1]/D.relative_to('/')
+        require(text(cfg/'public') and text(cfg/'public')==text(D/'public') and text(cfg/'peer')==text(D/'peer'),'Different tunnel pair')
+        require((cfg/'ports').is_file() and not (cfg/'ports').is_symlink(),'Missing port rules')
+        new=ports(text(cfg/'ports'))
+    elif action in ('remove','disable','enable'):
+        pool=disabled if action=='enable' else rows
+        print('Choose from:',', '.join(specs(pool)) or 'none')
+        pick=input('Protocol/port (example tcp/18443): ').strip().lower()
+        require(pick in specs(pool),'Unknown port')
+        selected=[r for r in pool if f'{r[0]}/{r[1]}'==pick]
+        if action=='enable':
+            require(pick not in current,'Port already active')
+            new=ports(format_rows(rows+selected))
+        else:
+            new=ports(format_rows([r for r in rows if r not in selected]))
     else:
-        print('Current:',','.join(specs(rows)))
-        items=input('Complete replacement list, tcp/18443,udp/20000 or none: ').lower().replace(' ','').split(',')
-    new=make_rows(items,get_sources() if iran and items!=['none'] else ['192.0.2.25/32'])
+        prompt='Add ports' if action=='add' else 'Replace ALL ports and client rules (none clears all)'
+        items=input(prompt+' (tcp/18443,udp/20000): ').lower().replace(' ','').split(',')
+        require(action!='add' or items!=['none'],'Enter a port')
+        new=make_rows(items,get_sources() if iran and items!=['none'] else ['192.0.2.25/32'])
+        if action=='add':
+            require(not set(current).intersection(specs(new)),'Already present. Edit clients instead.')
+            new=sorted(set(rows+new))
+    if new==rows: print('No changes.'); return
     print('New rules (Iran enforces client addresses):\n'+format_rows(new))
     require(yes('Save and restart HiTunnel if active? Brief interruption possible.'),'Canceled')
     previous=text(D/'ports')
     backup()
     running=active(BASE)
-    put(D/'ports',format_rows(new))
-    if running:
-        try: start(True)
-        except Exception:
-            put(D/'ports',previous)
+    remaining=[r for r in disabled if f'{r[0]}/{r[1]}' not in specs(new)]
+    if action=='disable':
+        remaining=[r for r in remaining if r not in selected]+selected
+    try:
+        if remaining!=disabled: put(saved,format_rows(remaining))
+        put(D/'ports',format_rows(new))
+        if running: start(True)
+    except BaseException:
+        put(D/'ports',previous)
+        if remaining!=disabled: put(saved,format_rows(disabled))
+        if running:
             print('Previous ports restored. Trying previous settings.')
             start(True)
-            raise
+        raise
 
 def mode(value):
     require(iran and value in MODES,'On Iran: mode wg|auto|gre|off')
@@ -902,6 +937,14 @@ def screen(title):
     print(color(title.center(width), '1;37'))
     print(color('='*width))
 
+def proxy_sample():
+    if not iran or proxy_mode()!='auto' or not active(WORKER): return ''
+    line=run('journalctl','-u',WORKER,'--since','3 min ago','--grep','^Proxy TLS ms:', '-n','1','-o','cat','--no-pager',check=False)
+    m=re.fullmatch(r"Proxy TLS ms: [{]'wg': (None|[0-9]+), 'gre': (None|[0-9]+)} preferred: (wg|gre|off|None)",line)
+    if not m: return 'No recent proxy sample'
+    wg,gre,route=m.groups()
+    return f'Last TLS   WG {wg} / GRE {gre} ms | preferred {route}' if (wg,gre)!=('None','None') else 'Both proxy probes failed'
+
 def home():
     screen('HiTunnel Manager  v'+VERSION)
     state=run('systemctl','is-active',BASE,check=False) or 'unknown'
@@ -912,12 +955,71 @@ def home():
     print(' Autostart  '+('on' if auto else 'off'))
     if iran:
         paths={'wg':'WireGuard','gre':'GRE / IPsec','off':'Off','auto':'Auto'}
-        print(' Mode       '+paths.get(text(D/'mode'),'-'))
+        print(' Forwarding '+paths.get(text(D/'mode'),'-'))
         route=paths.get(text(RUN/'active'),'-') if state=='active' else '-'
         print(' New flows  '+color(route))
         if not active(MON): print(color(' Monitor stopped',33))
 
+    opt=options()
+    print(' Proxy      '+((proxy_mode() if iran else 'exit') if opt.get('proxy') else 'off'))
+    if opt.get('proxy') and iran and proxy_mode()=='auto': print(' '+proxy_sample())
+    print(' Webhooks   '+('configured' if opt.get('hooks') else 'off'))
+    if opt.get('proxy') or opt.get('hooks'):
+        print(' Worker     '+('running' if active(WORKER) else 'stopped'))
+    if OLD.exists(): print(color(' Legacy gre-manager config present',33))
+    print(' Forwarding, proxy and webhooks have separate controls.')
+
+def traffic():
+    def counters():
+        return {k:[int(text(Path('/sys/class/net',dev,'statistics',x+'_bytes')) or 0)
+                   for x in ('rx','tx')] for k,dev in DEV.items()}
+    first=counters()
+    start_time=time.monotonic()
+    time.sleep(1)
+    last=counters()
+    elapsed=time.monotonic()-start_time
+    for k,dev in DEV.items():
+        if not Path('/sys/class/net',dev).exists():
+            print(dev,'unavailable')
+            continue
+        print(dev,'| totals since interface creation and current rates')
+        for label,a,b in zip(('RX','TX'),first[k],last[k]):
+            print(f'  {label} {b/1048576:.2f} MiB | {max(0,b-a)*8/elapsed/1e6:.3f} Mbit/s')
+    print('IPsec:', 'installed' if installed() else 'unavailable')
+
+def connected():
+    tools_status()
+    if iran:
+        if options().get('proxy'): print('Local proxy:',PROXY,proxy_sample())
+        for name in integrations():
+            if name.endswith('.service'):
+                print(name,'running' if active(name) else 'stopped')
+        print('Managed clients use the local proxy policy. Direct exceptions may apply.')
+        print('Forwarding policy:',text(D/'mode'),'| selected:',text(RUN/'active') if active(MON) else 'monitor stopped')
+    sockets=run('ss','-Hnt','state','established',check=False).splitlines()
+    for k in NAMES:
+        print(DEV[k], 'established relay connections:',sum(any(addr(k,True)+':'+str(p) in row.split() or addr(k)+':'+str(p) in row.split() for p in (13129,19444)) for row in sockets))
+    if OLD.exists():
+        print('Separate gre-manager service:', 'active' if active('gre-manager.service') else 'inactive')
+
+def recent_snapshots():
+    return sorted((p for p in BACK.glob('*') if re.fullmatch(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{6}',p.name)
+                   and p.is_dir() and not p.is_symlink()),reverse=True)[:10]
+
+def recovery():
+    print('Private snapshots:',BACK)
+    found=recent_snapshots()
+    if not found: print('No snapshots yet.')
+    for path in found:
+        cfg=path/D.relative_to('/')
+        complete=all((cfg/name).is_file() for name in ('config','ports','private','peer'))
+        print(path.name,'configuration present' if complete else 'partial snapshot')
+    print('Keep keys private. For rollback see docs/OPERATIONS.fa.md. No files changed.')
+
 def show_ports():
+    disabled=text(D/'disabled-ports')
+    if disabled and disabled!='# proxy-only': print('Disabled rules:',disabled)
+    print('Configured forwarding rules (both hosts must agree):')
     for proto,p,src in ports():
         print(f' {proto.upper():3}  {p:5}  '+(src if iran else 'from tunnel'))
 
@@ -949,16 +1051,26 @@ def page(title,items,main_page=False):
 def menu():
     control=[('Start',start),('Stop',lambda:confirmed(stop)),('Restart',lambda:confirmed(lambda:start(True))),
              ('Enable autostart',lambda:boot(True)),('Disable autostart',lambda:boot(False))]
-    settings=[('List ports',show_ports),('Change ports',edit)]
-    if iran: settings.extend([('Client IPs - all ports',change_clients),('Client IPs - one port',lambda:change_clients(True))])
-    items=[('Status and tests',[('Status',status),('Test both tunnels',diagnose),('Recent logs',view_log)]),
-           ('Tunnel control',control),('Ports and access',settings)]
+    settings=[('List ports',show_ports)]
+    for action in ('add','remove','disable','enable'):
+        settings.append((action.title()+' port',lambda op=action:edit(action=op)))
+    if iran: settings.extend([('Client IPs - one port',lambda:change_clients(True)),('Client IPs - all ports',change_clients)])
+    settings.append(('Replace all rules',edit))
     if iran:
-        items.append(('Select route',[('WireGuard',lambda:mode('wg')),('GRE / IPsec',lambda:mode('gre')),
-                    ('Automatic',lambda:mode('auto')),('Stop new flows',lambda:mode('off'))]))
-    elif not SW.exists(): items.append(('Pair servers',[('Show public code',token),('Finish pairing',finish)]))
-    items.append(('Services and maintenance',tools_menu))
-    items.extend([('Create backup',backup),('Update from GitHub',update)])
+        control.append(('Select route for new forwarded connections',[(m,lambda v=m:mode(v)) for m in MODES]))
+    elif not SW.exists(): control.append(('Pair servers',[('Show public code',token),('Finish pairing',finish)]))
+    control.extend([('MTU',tune_mtu),('IPsec transport / WireGuard UDP port',transport)])
+    security=[('Security audit',audit),('Show IKE secret',lambda:ike_secret(True)),('Rotate IKE secret',ike_secret)]
+    if iran: security.append(('DDNS client',ddns))
+    monitor=[('Test both tunnels and latency',diagnose),('Recent logs',view_log),('Toggle watchdog',watchdog),
+             ('Web dashboard',[('Enable / reset password',dashboard),('Disable',lambda:configure_worker('dashboard',False))])]
+    if iran: monitor.extend([('Proxy connectivity',proxy_test),('Compare download speeds',lambda:proxy_test(True))])
+    items=[('Dashboard',[('Status',status),('Live traffic',traffic)]),
+           ('Tunnel control',control),('Ports and access',settings),('Proxy management',proxy_menu),
+           ('Connected services',connected),('Webhook relay',[('Status',tools_status),('Enable',hooks),('Disable',lambda:configure_worker('hooks',False))]),
+           ('Firewall and security',security),('Monitoring and diagnostics',monitor),
+           ('Backup and recovery',[('Create private backup',backup),('Check recent snapshots',recovery),('Restore forwarding rules only',lambda:edit(action='restore'))]),
+           ('Update from GitHub',update),('Uninstall HiTunnel',uninstall)]
     page('',items,True)
 
 # Optional services. systemd passes only the worker configuration to a dynamic UID.
@@ -1622,7 +1734,12 @@ def ensure_command():
 
 def live_upgrade():
     import hashlib
-    if hashlib.sha256(BIN.read_bytes()).hexdigest()=='4b396c7820a577b1e403ee97e4ed484d3fc9aab8a8f02389d4570b32bcc6618b':
+    if hashlib.sha256(BIN.read_bytes()).hexdigest() in (
+        'b4cfce5c55c6cc14509198394075a7a3a1b6bd6ea7e0b6c9f65f6ac0a6ab528e',
+        '3690fdfe340a18835267ba6128b5a088c0f2e86a94e05e854ac931882bacd8c9',
+        '4d2a796259920a7bc64a3abbb8aaa0d366419008349b7e24ec409ff12f7d775c',
+        'e1af889272c96fcb472830e3d5a73b424c8aed641e78624e7047fcd83e7c124f',
+        '4b396c7820a577b1e403ee97e4ed484d3fc9aab8a8f02389d4570b32bcc6618b'):
         verify()
         backup()
         ensure_command()
@@ -1667,7 +1784,7 @@ def main():
         return
     if cmd in ('-h','--help','help'):
         print(__doc__)
-        print('setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | client-port | tools | proxy | proxy-mode auto|wg|gre|off | proxy-test | hooks | hooks-managed origin|edge|disable | audit | mode wg|gre|auto|off | enable | disable | backup')
+        print('traffic | services | backups | setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | client-port | tools | proxy | proxy-mode auto|wg|gre|off | proxy-test | hooks | hooks-managed origin|edge|disable | audit | mode wg|gre|auto|off | enable | disable | backup')
         return
     if cmd=='_serve':
         require(os.geteuid()!=0,'Worker requires an unprivileged user')
@@ -1696,7 +1813,7 @@ def main():
     if cmd=='setup': return launch()
     if cmd=='install': return install()
     context(json.loads((D/'config').read_text()))
-    ops={'proxy-mode':lambda:set_proxy_mode(sys.argv[2] if len(sys.argv)==3 else ''),'tools':tools_menu,'proxy':proxy_menu,'proxy-test':proxy_test,'hooks':hooks,'hooks-managed':dedicated_hooks,'audit':audit,'_health':health,'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
+    ops={'traffic':traffic,'services':connected,'backups':recovery,'proxy-mode':lambda:set_proxy_mode(sys.argv[2] if len(sys.argv)==3 else ''),'tools':tools_menu,'proxy':proxy_menu,'proxy-test':proxy_test,'hooks':hooks,'hooks-managed':dedicated_hooks,'audit':audit,'_health':health,'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
     require(cmd in ops,'See hitunnel help')
     ops[cmd]()
 

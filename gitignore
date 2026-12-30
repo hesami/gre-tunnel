@@ -62,6 +62,7 @@ ddns.cache
 # Private backups and machine-specific exports
 dualpath-backup/
 dualpath-backups/
+hitunnel-backups/
 backups/
 *.bak
 *.orig
