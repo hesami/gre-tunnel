@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='3.2.0'
+VERSION='3.3.0'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -56,7 +56,7 @@ def text(p):
     return p.read_text().strip() if p.exists() else ''
 
 def yes(question):
-    return input(question+' [y/N] ').strip().lower()=='y'
+    return input(color('\n ? '+question+' [y/N] ',33)).strip().lower()=='y'
 
 def context(config):
     global c,iran
@@ -194,7 +194,7 @@ def make_rows(items,sources):
     return ports('\n'.join(lines))
 
 def get_sources():
-    s=input('Allowed client IPv4 or CIDRs, comma separated: ').strip()
+    s=ask('Allowed client IPv4 or CIDRs, comma separated: ').strip()
     sources=[str(ip.IPv4Network(v.strip())) for v in s.split(',')]
     if '0.0.0.0/0' in sources:
         require(yes('Allow access from ALL IPv4 addresses?'),'Canceled')
@@ -205,15 +205,15 @@ def token():
     obj=[c['ROLE'],c['LOCAL_IP'],c['REMOTE_IP'],text(D/'public'),specs(ports())]
     if iran:
         require(SW.exists(),'Pair Iran first')
-        print('SECRET return code. Paste only on Outside. Clear clipboard afterward.')
+        notice('SECRET return code. Paste only on Outside. Clear clipboard afterward.','WARNING')
         obj.extend([text(D/'peer'),text(D/'psk')])
     else:
-        print('Public setup code for Iran:')
+        notice('Public setup code for Iran:','INFO')
     print('DP1.'+base64.urlsafe_b64encode(json.dumps(obj).encode()).decode())
 
 def receive(private=False):
     require(sys.stdin.isatty(),'SSH terminal required')
-    s=(getpass.getpass('Paste SECRET return code from Iran (hidden): ') if private else input('Paste public code from Outside: ')).strip()
+    s=(getpass.getpass('Paste SECRET return code from Iran (hidden): ') if private else ask('Paste public code from Outside: ')).strip()
     try:
         require(s.startswith('DP1.') and len(s)<16384,'Code')
         obj=json.loads(base64.b64decode(s[4:],altchars=b'-_',validate=True))
@@ -233,10 +233,10 @@ def wizard():
         keys()
         if SW.exists():
             verify()
-            print('Existing pairing, keys and ports kept.')
+            notice('Existing pairing, keys and ports kept.','OK')
             return
         if not iran: return
-    role='2' if iran else input('Role: 1 Outside, 2 Iran [1]: ').strip() or '1'
+    role='2' if iran else ask('Role: 1 Outside, 2 Iran [1]: ').strip() or '1'
     require(role in ('1','2'),'Choose 1 or 2')
     if role=='2':
         _,remote,local,pub,items=receive()
@@ -244,7 +244,8 @@ def wizard():
         require(not c or c==new,'Pairing endpoint mismatch')
         context(new)
         validate_local()
-        print('Outside:',remote,'Ports:',items)
+        field('Outside',remote)
+        field('Ports',', '.join(items))
         rows=make_rows(items,get_sources() if items else [])
         require(yes('Trust these endpoints and forward only these application ports?'),'Canceled')
         put(D/'config',json.dumps(c))
@@ -254,17 +255,17 @@ def wizard():
         put(D/'mode','wg' if rows else 'off')
         provision(pub,provision_secret)
     else:
-        print('Local IPv4 addresses:',sorted(local_ip()))
+        field('Local IPv4',', '.join(sorted(local_ip())))
         ips=sorted(local_ip())
         if len(ips)==1:
-            local=input('Exit IPv4 ['+ips[0]+']: ').strip() or ips[0]
-        else: local=input('Exit public IPv4: ').strip()
-        remote=input('Iran public IPv4: ').strip()
+            local=ask('Exit IPv4 ['+ips[0]+']: ').strip() or ips[0]
+        else: local=ask('Exit public IPv4: ').strip()
+        remote=ask('Iran public IPv4: ').strip()
         context(dict(ROLE='turkey',LOCAL_IP=local,REMOTE_IP=remote))
         validate_local()
-        items=input('Application ports only, tcp/18443,udp/20000 or none: ').lower().replace(' ','').split(',')
+        items=ask('Application ports only, tcp/18443,udp/20000 or none: ').lower().replace(' ','').split(',')
         rows=make_rows(items,['192.0.2.25/32'])
-        print('Only tunnel peers can use these inbound rules. Source ACL is enforced in Iran.')
+        notice('Only tunnel peers can use these inbound rules. Source ACL is enforced in Iran.','WARNING')
         put(D/'ports',format_rows(rows))
         put(D/'mode','wg' if rows else 'off')
         keys()
@@ -275,7 +276,7 @@ def finish():
     _,remote,local,pub,items,peer,secret=receive(True)
     require((local,remote,peer,items)==(c['LOCAL_IP'],c['REMOTE_IP'],text(D/'public'),specs(ports())),'Return code does not match this host and port list')
     provision(pub,secret)
-    print('Paired successfully.')
+    notice('Paired successfully.','OK')
 
 def verify():
     for name in ('private','public','peer','dualpath.conf','config','ports','mode'):
@@ -513,18 +514,26 @@ def history(hours=24):
                         row[6]=max([row[6]]+samples)
                     latest=max(latest,ts)
                 except (ValueError,TypeError,OverflowError,OSError): continue
-    print('Tehran | Auto forwarding probes only | missing hours = no data')
+    notice('Tehran | Auto forwarding probes only | missing hours = no data','INFO')
     if not buckets:
-        print('No samples. Check Auto mode and monitor status.')
+        notice('No samples. Check Auto mode and monitor status.','WARNING')
         return
     print('Last sample:',datetime.fromtimestamp(latest,zone).strftime('%F %T'))
-    print('Hour          Path  Tests  Picked Failed  Loss   Avg ms  Max ms')
+    if columns()>=65: print(color('Hour          Path  Tests  Picked Failed  Loss   Avg ms  Max ms',36))
     for (label,k),(tests,picked,failed,sent,received,total,peak) in sorted(buckets.items(),reverse=True):
         loss=f'{100*(1-received/sent):.1f}%' if sent else '-'
         avg=f'{total/received:.1f}' if received else '-'
         high=f'{peak:.1f}' if received else '-'
-        print(f'{label}  {k:4} {tests:5} {picked:6} {failed:6} {loss:>6} {avg:>7} {high:>7}')
-    print('Picked = selected for new flows. Failed = path check failed, including TCP or IPsec.')
+        shade=31 if failed==tests else 33 if failed or received<sent else 32
+        if columns()<65:
+            section(label+' / '+k)
+            field('Tests / picked',f'{tests} / {picked}')
+            field('Failed / loss',f'{failed} / {loss}',shade)
+            field('Avg / max ms',f'{avg} / {high}')
+        else:
+            print(f'{label}  {k:4} {tests:5} {picked:6} '+color(f'{failed:6} {loss:>7}',shade)+f' {avg:>7} {high:>7}')
+
+    notice('Picked = selected for new flows. Failed = path check failed, including TCP or IPsec.','INFO')
 
 def collect_quality(k,rows):
     samples=[]
@@ -609,7 +618,7 @@ def backup():
             target.parent.mkdir(parents=True,exist_ok=True)
             if p.is_dir(): shutil.copytree(p,target,symlinks=True)
             else: shutil.copy2(p,target)
-    print('Root-only backup (contains keys):',dest)
+    field('Private backup',dest,36)
     return dest
 
 def service(*args):
@@ -696,21 +705,25 @@ def install(batch=None):
     if iran and text(FWD)!='1' and not (RUN/'forward').exists():
         require(batch is not None or yes('Enable IPv4 forwarding while active and block unrelated transit on this non-router?'),'Not started. Re-run install to finish.')
         put(D/'forward-consent','yes')
-    print('Installed',VERSION,'|',c['ROLE'])
+    notice('Installed HiTunnel '+VERSION+' / '+c['ROLE'],'OK')
     if batch is not None: return
     if not SW.exists() or (iran and not existing):
         token()
     if 'setup' in sys.argv: return
     if not iran and not SW.exists():
-        print('Install on Iran next. Then run hitunnel finish here.')
+        notice('Install on Iran next. Then run hitunnel finish here.','INFO')
     elif iran and not existing:
-        print('Run hitunnel finish on Outside, then hitunnel start on Outside and Iran in order.')
+        notice('Run hitunnel finish on Outside, then hitunnel start on Outside and Iran in order.','INFO')
     else:
-        print('Use hitunnel menu. Existing services adopt updated code on next restart.')
-        if iran: print('To repeat secret return code: hitunnel code')
-    print('Backup:',dest)
+        notice('Use hitunnel menu. Existing services adopt updated code on next restart.','INFO')
+        if iran: notice('To repeat secret return code: hitunnel code','INFO')
+    field('Backup',dest,36)
 
 def status():
+    if sys.stdout.isatty():
+        dashboard_status()
+        tools_status()
+        return
     print('HiTunnel',VERSION,c['ROLE'],'| service:',run('systemctl','is-active',BASE,check=False))
     print('Ports:',text(D/'ports') if iran else text(D/'ports').splitlines())
     if iran:
@@ -730,14 +743,14 @@ def start(restart=False):
     verify()
     service('restart' if restart else 'start',BASE)
     if iran: service('start',MON)
-    print('Started. Check hitunnel status after 20 seconds.')
+    notice('Started. Check hitunnel status after 20 seconds.','OK')
 
 def stop():
     require(not integrations() and not options().get('bridge'),'Remove managed proxy integrations and bridge before stopping HiTunnel')
     if iran: service('stop',MON)
     service('stop',BASE)
     if (RUN/'owned').exists(): run(str(BIN),'down',timeout=130)
-    print('Stopped. Configuration kept.')
+    notice('Stopped. Configuration kept.','INFO')
 
 def wait_for_xfrm():
     for i in range(13):
@@ -765,13 +778,13 @@ def change_clients(single=False):
     items=specs(old)
     if single:
         print(', '.join(items))
-        pick=input('Choose one protocol/port: ').strip().lower()
+        pick=ask('Choose one protocol/port: ').strip().lower()
         require(pick in items,'Unknown port')
         items=[pick]
     require(not (D/'ddns').exists() or json.loads(text(D/'ddns'))[1] not in items,'Disable DDNS first')
     keep=[r for r in old if f'{r[0]}/{r[1]}' not in items]
     new=sorted(set(keep+make_rows(items,get_sources())))
-    if new==old: print('No changes.'); return
+    if new==old: notice('No changes.','INFO'); return
     print(format_rows(new))
     if not yes('Replace client access for '+', '.join(items)+'?'): return
     backup()
@@ -807,22 +820,22 @@ def apply_clients(old,new):
         raise
     finally:
         service('start',MON)
-    print('Updated. Reconnect the client. Tunnel interfaces preserved.')
+    notice('Updated. Reconnect the client. Tunnel interfaces preserved.','OK')
 
 def edit(acl=False,action='replace'):
     if acl: return change_clients()
     require(not (D/'ddns').exists(),'Disable DDNS first')
     rows=ports()
     current=specs(rows)
-    print('Current:',', '.join(current) or 'none')
-    print('Update both hosts. Add on Outside first. Remove on Iran first.')
+    field('Current ports',', '.join(current) or 'None')
+    notice('Update both hosts. Add on Outside first. Remove on Iran first.','WARNING')
     saved=D/'disabled-ports'
     disabled=parse(text(saved),'',set()) if text(saved) else []
     if action=='restore':
         choices=recent_snapshots()
         require(choices,'No backups found')
         for i,path in enumerate(choices,1): print(i,path.name)
-        n=int(input('Restore forwarding rules from backup number: '))
+        n=int(ask('Restore forwarding rules from backup number: '))
         require(1<=n<=len(choices),'Invalid selection')
         cfg=choices[n-1]/D.relative_to('/')
         require(text(cfg/'public') and text(cfg/'public')==text(D/'public') and text(cfg/'peer')==text(D/'peer'),'Different tunnel pair')
@@ -830,8 +843,8 @@ def edit(acl=False,action='replace'):
         new=ports(text(cfg/'ports'))
     elif action in ('remove','disable','enable'):
         pool=disabled if action=='enable' else rows
-        print('Choose from:',', '.join(specs(pool)) or 'none')
-        pick=input('Protocol/port (example tcp/18443): ').strip().lower()
+        field('Available ports',', '.join(specs(pool)) or 'None')
+        pick=ask('Protocol/port (example tcp/18443): ').strip().lower()
         require(pick in specs(pool),'Unknown port')
         selected=[r for r in pool if f'{r[0]}/{r[1]}'==pick]
         if action=='enable':
@@ -841,13 +854,13 @@ def edit(acl=False,action='replace'):
             new=ports(format_rows([r for r in rows if r not in selected]))
     else:
         prompt='Add ports' if action=='add' else 'Replace ALL ports and client rules (none clears all)'
-        items=input(prompt+' (tcp/18443,udp/20000): ').lower().replace(' ','').split(',')
+        items=ask(prompt+' (tcp/18443,udp/20000): ').lower().replace(' ','').split(',')
         require(action!='add' or items!=['none'],'Enter a port')
         new=make_rows(items,get_sources() if iran and items!=['none'] else ['192.0.2.25/32'])
         if action=='add':
             require(not set(current).intersection(specs(new)),'Already present. Edit clients instead.')
             new=sorted(set(rows+new))
-    if new==rows: print('No changes.'); return
+    if new==rows: notice('No changes.','INFO'); return
     print('New rules (Iran enforces client addresses):\n'+format_rows(new))
     require(yes('Save and restart HiTunnel if active? Brief interruption possible.'),'Canceled')
     previous=text(D/'ports')
@@ -864,7 +877,7 @@ def edit(acl=False,action='replace'):
         put(D/'ports',previous)
         if remaining!=disabled: put(saved,format_rows(disabled))
         if running:
-            print('Previous ports restored. Trying previous settings.')
+            notice('Previous ports restored. Trying previous settings.','WARNING')
             start(True)
         raise
 
@@ -887,12 +900,15 @@ def boot(on):
 def diagnose():
     rows=ports()
     for k in NAMES:
+        section('WireGuard' if k=='wg' else 'GRE / IPsec')
         if k=='gre' and not installed():
-            print('GRE skipped: missing IPsec SA')
+            notice('GRE skipped: missing IPsec SA','WARNING')
             continue
         print(k,run('ping','-n','-q','-I',DEV[k],'-c','8','-i','0.3','-W','1',addr(k,True),check=False))
-        if iran: print('Pilot score (lower is better, None = unavailable):',measure(k,rows))
-    print('No bandwidth test performed.')
+        if iran:
+            score=measure(k,rows)
+            field('Score (lower wins)',score if score is not None else 'Unavailable',32 if score is not None else 31)
+    notice('Latency check only. No bandwidth test performed.')
 
 REPO='hesami/hitunnel'
 RELEASES='https://github.com/'+REPO+'/releases/'
@@ -918,7 +934,7 @@ def candidate():
     require(isinstance(meta,dict) and meta.get('repository')==REPO,'Invalid release')
     version=meta['version']
     if semver(version)<=semver(VERSION):
-        print('No newer stable release available.'); return None
+        notice('No newer stable release available.','INFO'); return None
     body=fetch('download/v'+version+'/dualpath.py',1024*1024)
     require(hashlib.sha256(body).hexdigest()==meta['sha256'],'Checksum mismatch. Update canceled.')
     code=body.decode('utf-8')
@@ -962,7 +978,7 @@ def update():
             sp.run(['/usr/bin/python3','-I',str(src),'_upgrade'],check=True,timeout=90)
         resume()
     except (Exception,KeyboardInterrupt):
-        print('Update failed. Restoring saved program and service files.')
+        notice('Update failed. Restoring saved program and service files.','WARNING')
         for f,m in ((BIN,0o755),(UNIT/BASE,0o644),(UNIT/MON,0o644)):
             put(f,(dest/f.relative_to('/')).read_text(),m)
         service('daemon-reload')
@@ -982,15 +998,15 @@ def launch():
     was_paired=SW.exists()
     install()
     if not SW.exists():
-        print('Keep this terminal open. Run the same installer on Iran and paste its return code here.')
+        notice('Keep this terminal open. Run the same installer on Iran and paste its return code here.','INFO')
         finish()
     elif iran and not was_paired:
-        print('Paste the secret code above on the exit server. It will start automatically.')
+        notice('Paste the secret code above on the exit server. It will start automatically.','WARNING')
     verify()
     start(active(BASE))
     if iran: wait_monitor()
     boot(True)
-    print('Services enabled for boot. Run hitunnel to manage this host.')
+    notice('Services enabled for boot. Run hitunnel to manage this host.','OK')
     status()
 
 def view_log():
@@ -1001,12 +1017,45 @@ def color(value,shade=36):
         return f'\033[{shade}m{value}\033[0m'
     return value
 
+def ask(question):
+    return input(color('\n > ',36)+color(question,1))
+
+def notice(message,kind='INFO'):
+    import textwrap
+    shade={'OK':32,'WARNING':33,'ERROR':31}.get(kind,36)
+    tag='['+kind+'] '
+    lines=textwrap.wrap(message,columns()-len(tag)-1,break_long_words=False)
+    for i,line in enumerate(lines):
+        print(' '+(color(tag,shade) if not i else ' '*len(tag))+line)
+
+def columns():
+    return max(20,min(76,shutil.get_terminal_size().columns-1))
+
+def section(title):
+    print(color('\n '+title+' '+ '-'*max(0,columns()-len(title)-2),'1;36'))
+
+def field(label,value,shade=0):
+    import textwrap
+    width=columns()
+    pad=min(21,width//2)
+    prefix=' '+label.ljust(pad)+'  '
+    if len(label)>pad or len(str(value))>width-len(prefix) and len(str(value))<=width-3:
+        print(' '+label)
+        prefix='   '
+    for i,line in enumerate(textwrap.wrap(str(value),width-len(prefix)) or ['-']):
+        print((prefix if not i else ' '*len(prefix))+(color(line,shade) if shade else line))
+
+def flag(label,on,required=False):
+    if required: field(label,'Running' if on else 'Stopped',32 if on else 31)
+    else: field(label,'Enabled' if on else 'Off',32 if on else 90)
+
 def screen(title):
-    width=min(42,max(22,shutil.get_terminal_size().columns-1))
-    if sys.stdout.isatty() and os.getenv('TERM')!='dumb': print('\033[2J\033[H',end='')
+    width=columns()
+    if sys.stdout.isatty() and os.getenv('TERM')!='dumb' and 'NO_COLOR' not in os.environ: print('\033[2J\033[H',end='')
     print(color('='*width))
-    print(color(title.center(width), '1;37'))
+    print(color(title.center(width),1))
     print(color('='*width))
+
 
 def proxy_sample():
     if not iran or proxy_mode()!='auto' or not active(WORKER): return ''
@@ -1020,25 +1069,22 @@ def home():
     screen('HiTunnel Manager  v'+VERSION)
     state=run('systemctl','is-active',BASE,check=False) or 'unknown'
     auto=run('systemctl','is-enabled',BASE,check=False)=='enabled'
-    print(' Role       '+color('Iran' if iran else 'Outside'))
-    print(' Peer       '+c['REMOTE_IP'])
-    print(' Service    '+color(state,32 if state=='active' else 33))
-    print(' Autostart  '+('on' if auto else 'off'))
-    if iran:
-        paths={'wg':'WireGuard','gre':'GRE / IPsec','off':'Off','auto':'Auto'}
-        print(' Forwarding '+paths.get(text(D/'mode'),'-'))
-        route=paths.get(text(RUN/'active'),'-') if state=='active' else '-'
-        print(' New flows  '+color(route))
-        if not active(MON): print(color(' Monitor stopped',33))
-
+    field('Server',('Iran' if iran else 'Outside')+'  /  '+c['REMOTE_IP']+' (peer)')
+    field('Service',state,32 if state=='active' else 31)
+    flag('Autostart',auto)
     opt=options()
-    print(' Proxy      '+((proxy_mode() if iran else 'exit') if opt.get('proxy') else 'off'))
-    if opt.get('proxy') and iran and proxy_mode()=='auto': print(' '+proxy_sample())
-    print(' Webhooks   '+('configured' if opt.get('hooks') else 'off'))
-    if opt.get('proxy') or opt.get('hooks'):
-        print(' Worker     '+('running' if active(WORKER) else 'stopped'))
+    if iran:
+        field('Forwarding',text(D/'mode'))
+        up=active(MON)
+        field('New flows',text(RUN/'active') if up else 'Monitor stopped',36 if up else 31)
+    field('Proxy',(proxy_mode() if iran else 'Exit') if opt.get('proxy') else 'Off')
+    flag('Webhooks',opt.get('hooks'))
+    if opt.get('proxy') or opt.get('hooks'): flag('Worker',active(WORKER),True)
     if OLD.exists(): print(color(' Legacy gre-manager config present',33))
-    print(' Forwarding, proxy and webhooks have separate controls.')
+    if opt.get('proxy') and iran and proxy_mode()=='auto':
+        sample=proxy_sample()
+        field('Last TLS',sample.removeprefix('Last TLS   ') or 'Unavailable',33 if 'preferred' not in sample or 'None' in sample else 36)
+
 
 def traffic():
     def counters():
@@ -1051,48 +1097,73 @@ def traffic():
     elapsed=time.monotonic()-start_time
     for k,dev in DEV.items():
         if not Path('/sys/class/net',dev).exists():
-            print(dev,'unavailable')
+            field(dev,'Unavailable',31)
             continue
-        print(dev,'| totals since interface creation and current rates')
+        section(dev+' / total and current rate')
         for label,a,b in zip(('RX','TX'),first[k],last[k]):
-            print(f'  {label} {b/1048576:.2f} MiB | {max(0,b-a)*8/elapsed/1e6:.3f} Mbit/s')
-    print('IPsec:', 'installed' if installed() else 'unavailable')
+            field(label,f'{b/1048576:.2f} MiB   {max(0,b-a)*8/elapsed/1e6:.3f} Mbit/s',36)
+    up=installed()
+    field('IPsec','Installed' if up else 'Unavailable',32 if up else 31)
 
 def connected():
     tools_status()
     if iran:
-        if options().get('proxy'): print('Local proxy:',PROXY,proxy_sample())
-        for name in integrations():
-            if name.endswith('.service'):
-                print(name,'running' if active(name) else 'stopped')
-        print('Managed clients use the local proxy policy. Direct exceptions may apply.')
-        print('Forwarding policy:',text(D/'mode'),'| selected:',text(RUN/'active') if active(MON) else 'monitor stopped')
+        section('Forwarding')
+        field('Policy',text(D/'mode'))
+        up=active(MON)
+        field('New connections',text(RUN/'active') if up else 'Monitor stopped',36 if up else 31)
+    section('Established relay connections')
+
     sockets=run('ss','-Hnt','state','established',check=False).splitlines()
     for k in NAMES:
-        print(DEV[k], 'established relay connections:',sum(any(addr(k,True)+':'+str(p) in row.split() or addr(k)+':'+str(p) in row.split() for p in (13129,19444)) for row in sockets))
+        field(DEV[k],sum(any(addr(k,True)+':'+str(p) in row.split() or addr(k)+':'+str(p) in row.split() for p in (13129,19444)) for row in sockets))
     if OLD.exists():
-        print('Separate gre-manager service:', 'active' if active('gre-manager.service') else 'inactive')
+        flag('Legacy GRE',active('gre-manager.service'))
 
 def recent_snapshots():
     return sorted((p for p in BACK.glob('*') if re.fullmatch(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{6}',p.name)
                    and p.is_dir() and not p.is_symlink()),reverse=True)[:10]
 
 def recovery():
-    print('Private snapshots:',BACK)
+    section('Private snapshots')
+    field('Directory',BACK)
     found=recent_snapshots()
-    if not found: print('No snapshots yet.')
+    if not found: notice('No snapshots yet.','INFO')
     for path in found:
         cfg=path/D.relative_to('/')
         complete=all((cfg/name).is_file() for name in ('config','ports','private','peer'))
-        print(path.name,'configuration present' if complete else 'partial snapshot')
-    print('Keep keys private. For rollback see docs/OPERATIONS.fa.md. No files changed.')
+        field(path.name,'Configuration present' if complete else 'Partial snapshot',32 if complete else 33)
+    notice('Keep keys private. For rollback see docs/OPERATIONS.fa.md. No files changed.','WARNING')
 
 def show_ports():
+    section('Configured forwarding rules')
+    rows=ports()
+    if not rows: field('Ports','None')
+    for proto,p,src in rows:
+        field(f'{proto.upper()} {p}','All IPv4 clients' if src=='0.0.0.0/0' and iran else src if iran else 'From tunnel',33 if iran and src=='0.0.0.0/0' else 36)
     disabled=text(D/'disabled-ports')
-    if disabled and disabled!='# proxy-only': print('Disabled rules:',disabled)
-    print('Configured forwarding rules (both hosts must agree):')
-    for proto,p,src in ports():
-        print(f' {proto.upper():3}  {p:5}  '+(src if iran else 'from tunnel'))
+    if disabled and disabled!='# proxy-only':
+        section('Disabled rules')
+        for line in disabled.splitlines(): print(color(' '+line,90))
+
+def dashboard_status():
+    section('HiTunnel '+VERSION+' / '+c['ROLE'])
+    field('Autostart',run('systemctl','is-enabled',BASE,check=False))
+    flag('Service',active(BASE),True)
+    if iran:
+        flag('Monitor',active(MON),True)
+        data=json.loads(text(RUN/'status') or '{}')
+        field('Last sample UTC',data.get('time_utc','Unavailable'))
+        field('New flows',data.get('new_flows','Unknown'))
+        for k,score in data.get('scores',{}).items():
+            field(DEV[k]+' score',score if score is not None else 'No score')
+    hs=run('wg','show','dp-wg','latest-handshakes',check=False).split()
+    age=int(time.time())-int(hs[-1]) if hs and hs[-1].isdigit() and int(hs[-1]) else None
+    field('Last WG handshake',f'{age}s ago' if age is not None else 'Unavailable',36 if age is not None else 33)
+    up=installed()
+    field('IPsec','Installed' if up else 'Unavailable',32 if up else 31)
+    for dev in DEV.values(): field(dev,run('ip','-br','addr','show','dev',dev,check=False) or 'Down')
+    show_ports()
 
 def confirmed(fn):
     if yes('Interrupt active connections?'): fn()
@@ -1103,11 +1174,14 @@ def page(title,items,main_page=False):
         else: screen(title)
         print()
         for n,(label,_) in enumerate(items,1):
-            print(' '+color(str(n)+')')+' '+label)
-        print('\n '+color('0)')+(' Exit' if main_page else ' Back'))
-        choice=input('\n Select > ').strip()
+            print(' '+color(f'{n:2})','1;36')+'  '+(color(label,33) if label.startswith(('Uninstall','Disable','Stop','Remove')) else label))
+        print(color(' '+'-'*(columns()-1),90))
+        print(' '+color(' 0)')+(' Exit' if main_page else ' Back'))
+        choice=input(color('\n Select > ','1;36')).strip()
         if choice=='0': return
-        if not choice.isdecimal() or len(choice)>2 or not 1<=int(choice)<=len(items): continue
+        if not choice.isdecimal() or len(choice)>2 or not 1<=int(choice)<=len(items):
+            input(color(f' Choose 0 to {len(items)}. Press Enter to retry. ',33))
+            continue
         label,action=items[int(choice)-1]
         try:
             if isinstance(action,list):
@@ -1116,8 +1190,8 @@ def page(title,items,main_page=False):
             screen(label)
             action()
         except (ValueError,OSError,RuntimeError,sp.SubprocessError,KeyError,SyntaxError) as err:
-            print(color('Error: '+str(err),31))
-        input('\n Press Enter to return...')
+            notice(str(err),'ERROR')
+        input(color('\n Press Enter to return... ',36))
 
 def menu():
     control=[('Start',start),('Stop',lambda:confirmed(stop)),('Restart',lambda:confirmed(lambda:start(True))),
@@ -1136,7 +1210,7 @@ def menu():
     monitor=[('Test both tunnels and latency',diagnose),('Recent logs',view_log),('Toggle watchdog',watchdog),
              ('Web dashboard',[('Enable / reset password',dashboard),('Disable',lambda:configure_worker('dashboard',False))])]
     if iran: monitor.extend([('Proxy connectivity',proxy_test),('Compare download speeds',lambda:proxy_test(True))])
-    overview=[('Status',status),('Live traffic',traffic)]
+    overview=[('Status',dashboard_status),('Live traffic',traffic)]
     if iran:
         overview.append(('Quality history (Tehran)',[(label,lambda h=h:history(h)) for label,h in [('Last hour',1),('Last 24 hours',24),('Last 7 days',168)]]))
     items=[('Dashboard',overview),
@@ -1336,9 +1410,10 @@ def bridge_settings(network,client):
 
 def docker_proxy():
     require(iran and options().get('proxy'),'Enable Iran proxy first')
-    name=input('Dedicated bridge network (off to remove): ').strip()
-    value=False if name=='off' else bridge_settings(name,input('Reserved static container IPv4: ').strip())
-    print('Bridge proxy:',value,'TCP 13128')
+    name=ask('Dedicated bridge network (off to remove): ').strip()
+    value=False if name=='off' else bridge_settings(name,ask('Reserved static container IPv4: ').strip())
+    field('Docker bridge',value['dev'] if value else 'Off')
+    if value: field('Proxy endpoint',value['gateway']+':13128')
     configure_worker('bridge',value)
 
 async def worker(opt):
@@ -1360,7 +1435,9 @@ async def worker(opt):
                     import html
                     state=html.escape(json.dumps(json.loads(text(VIEW) or '{}'),indent=2))
                     payload=('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="15">'
-                             '<title>HiTunnel</title><style>body{background:#102333;color:#bef5ee;font:16px monospace;margin:5%}</style>'
+                             '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                             '<title>HiTunnel</title><style>body{background:#0b1320;color:#e2edf7;font:16px/1.6 system-ui;margin:6vh auto;padding:0 20px;max-width:780px}'
+                             'h1{margin:0;color:#62e4cf}p{color:#acc2d5}pre{padding:20px;border:1px solid #32475e;border-radius:12px;background:#122234;white-space:pre-wrap;overflow-wrap:anywhere}</style>'
                              '<h1>HiTunnel</h1><p>Read only / refresh 15s</p><pre>'+state+'</pre>').encode()
                     writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n'+payload)
                 else: writer.write(b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="HiTunnel"\r\nConnection: close\r\n\r\n')
@@ -1431,7 +1508,7 @@ def set_proxy_mode(value):
     require(value!='off' or (not integrations() and not options().get('bridge')),'Remove managed proxy integrations before disabling the proxy')
     put(D/'proxy-mode',value)
     snapshot()
-    print('Proxy mode:',value)
+    field('Proxy policy',value,36)
 
 def snapshot():
     if not (D/'worker.json').exists(): return
@@ -1497,7 +1574,7 @@ def enable_proxy():
     import pwd
     users=[]
     if iran:
-        names=input('Additional local users, comma separated (root always allowed): ').strip()
+        names=ask('Additional local users, comma separated (root always allowed): ').strip()
         for name in filter(None,names.split(',')): users.append(pwd.getpwnam(name.strip()).pw_uid)
     configure_worker('proxy',True,users)
     if iran and not (D/'proxy-mode').exists(): set_proxy_mode('auto')
@@ -1526,12 +1603,12 @@ def hooks():
     users=[]
     port=True
     if iran:
-        port=int(input('Dedicated webhook backend on 127.0.0.1, port: '))
+        port=int(ask('Dedicated webhook backend on 127.0.0.1, port: '))
         require(1024<=port<=65535 and port not in (13128,13129,18787,19443,19444),'Invalid backend port')
         with socket.create_connection(('127.0.0.1',port),3): pass
     else:
-        print('Forward only verified webhook paths from your HTTPS server to 127.0.0.1:19443.')
-        users.append(pwd.getpwnam(input('Web server user [www-data]: ').strip() or 'www-data').pw_uid)
+        notice('Forward only verified webhook paths from your HTTPS server to 127.0.0.1:19443.','INFO')
+        users.append(pwd.getpwnam(ask('Web server user [www-data]: ').strip() or 'www-data').pw_uid)
     configure_worker('hooks',port,users)
 
 def dashboard():
@@ -1550,9 +1627,9 @@ def require_proxy(uid):
 
 def git_proxy(enable):
     import pwd
-    name=input('Git Linux user [root]: ').strip() or 'root'
+    name=ask('Git Linux user [root]: ').strip() or 'root'
     user=pwd.getpwnam(name)
-    host=input('HTTPS domain (blank for all): ').strip()
+    host=ask('HTTPS domain (blank for all): ').strip()
     key='http.'+('https://'+domain(host)+'.' if host else '')+'proxy'
     args=['runuser','-u',user.pw_name,'--','env','-i','HOME='+user.pw_dir,'PATH=/usr/bin:/bin','git','config','--global']
     current=run(*args,'--get-all',key,check=False)
@@ -1610,7 +1687,7 @@ def integrate(name,enable,exclude=''):
     if name!='apt':
         service('daemon-reload')
         if restart: service('restart',name)
-        else: print('Effective on next service start.')
+        else: notice('Effective on next service start.','INFO')
 
 def proxy_test(speed=False):
     require_proxy(0)
@@ -1620,7 +1697,13 @@ def proxy_test(speed=False):
     for url in urls:
         for via in ([PROXY,''] if speed else [PROXY]):
             result=sp.run(['curl','-q','-sS','-o','/dev/null','--noproxy','','--proxy',via,'--max-time','60','-w','%{http_code} %{speed_download}',url],text=True,capture_output=True)
-            print(url,via or 'direct',result.stdout+' (HTTP status, bytes/sec)' if not result.returncode else result.stderr.strip())
+            section(url.split('/')[2])
+            field('Route',via or 'Direct')
+            if result.returncode: field('Failed',result.stderr.strip(),31)
+            else:
+                code,rate=result.stdout.split()
+                field('HTTP status',code,32 if code.startswith(('2','3')) else 33 if code.startswith('4') else 31)
+                field('Download',rate+' B/s')
 
 def proxy_menu():
     items=[('Enable / change allowed users',enable_proxy),('Disable proxy',disable_proxy),('Status',tools_status)]
@@ -1630,7 +1713,7 @@ def proxy_menu():
         items.extend([('Test Telegram, GitHub, GitLab',proxy_test),('Speed comparison',lambda:proxy_test(True)),
                       ('Enable Git HTTPS',lambda:git_proxy(True)),('Disable Git HTTPS',lambda:git_proxy(False))])
         for label,name in [('APT','apt'),('GitLab Runner','gitlab-runner.service'),('Docker','docker.service'),('Telegram bot / custom service','')]:
-            def change(on,n=name): integrate(n or input('Systemd unit (example: bot.service): ').strip(),on,input('Direct domains, comma separated (blank for none): ').strip() if on else '')
+            def change(on,n=name): integrate(n or ask('Systemd unit (example: bot.service): ').strip(),on,ask('Direct domains, comma separated (blank for none): ').strip() if on else '')
             items.append((label,[('Enable',lambda fn=change:fn(True)),('Disable',lambda fn=change:fn(False))]))
     page('Proxy',items)
 
@@ -1640,9 +1723,45 @@ def disable_proxy():
 
 def tools_status():
     opt=options()
-    print('Worker:',active(WORKER),'| proxy:',bool(opt.get('proxy')),'| UIDs:',opt.get('uids',[]),'| hooks:',opt.get('hooks',False),'| dashboard:',bool(opt.get('dashboard')))
-    if iran: print('Proxy route:',proxy_mode(),'| Docker bridge:',opt.get('bridge','off'))
-    print('Managed:',list(integrations()),'| watchdog:',(D/'watchdog').exists(),'| DDNS:',text(D/'ddns') or 'off')
+    section('Local services')
+    needed=any(opt.get(k) for k in ('proxy','hooks','dashboard'))
+    if needed: flag('Worker',active(WORKER),True)
+    else: field('Worker','Running' if active(WORKER) else 'Idle')
+    flag('Proxy',opt.get('proxy'))
+    hooks_port=opt.get('hooks')
+    if type(hooks_port) is int and hooks_port: field('Webhook port',hooks_port)
+    else: flag('Webhooks',hooks_port)
+    flag('Web dashboard',opt.get('dashboard'))
+    flag('Watchdog',(D/'watchdog').exists())
+    if not iran: return
+    ddns=json.loads(text(D/'ddns') or '[]')
+    field('DDNS',' / '.join(ddns) if ddns else 'Off')
+    if opt.get('proxy'):
+        section('Outbound proxy')
+        field('Endpoint',PROXY)
+        field('Allowed UIDs',', '.join(map(str,opt.get('uids',[]))) or 'None')
+        field('Policy',proxy_mode())
+        bridge=opt.get('bridge') or {}
+        field('Docker bridge',bridge.get('dev','Off'))
+        if proxy_mode()=='auto':
+            sample=proxy_sample()
+            match=re.fullmatch(r'Last TLS   WG (\w+) / GRE (\w+) ms [|] preferred (\w+)',sample)
+            if match:
+                wg,gre,route=match.groups()
+                for label,value in [('WireGuard TLS',wg),('GRE / IPsec TLS',gre)]:
+                    field(label,value+' ms' if value.isdigit() else 'Probe failed',32 if value.isdigit() else 31)
+                field('Preferred path',route,36)
+            else: field('Latest TLS probe',sample or 'Unavailable',31 if 'failed' in sample else 33)
+    section('Managed clients')
+    clients=integrations()
+    if not clients: field('Clients','None')
+    for name in clients:
+        if name.endswith('.service'): flag(name[:-8],active(name),True)
+        elif name.startswith('git:'):
+            _,user,host=name.split(':',2)
+            field('Git / '+user,host or 'Default proxy')
+        else: field(name,'Configured',36)
+
 
 def timer_sync():
     if (D/'watchdog').exists() or (D/'ddns').exists() or options().get('dashboard'):
@@ -1663,13 +1782,13 @@ def resolve_client(host):
 
 def ddns():
     require(iran,'Only on Iran')
-    host=input('DDNS hostname (blank to stop refresh and keep current IPs): ').strip()
+    host=ask('DDNS hostname (blank to stop refresh and keep current IPs): ').strip()
     if not host:
         (D/'ddns').unlink(missing_ok=True)
     else:
         current=ports()
         print(', '.join(specs(current)))
-        item=input('One protocol/port to replace its client list: ').strip()
+        item=ask('One protocol/port to replace its client list: ').strip()
         require(item in specs(current),'Unknown port')
         sources=resolve_client(host)
         require(sources and yes('Replace allowed clients of '+item+' with '+str(sources)+' and trust future DNS answers?'),'Canceled')
@@ -1697,7 +1816,7 @@ def health():
     if iran and (D/'ddns').exists(): refresh_ddns(*json.loads(text(D/'ddns')))
 
 def tune_mtu():
-    value=input('MTU 1280..1400, blank to probe both paths: ').strip()
+    value=ask('MTU 1280..1400, blank to probe both paths: ').strip()
     if not value:
         for size in range(1400,1279,-10):
             if all('ttl=' in run('ping','-4','-M','do','-s',str(size-28),'-c','1','-W','1','-I',DEV[k],addr(k,True),check=False) for k in NAMES):
@@ -1721,10 +1840,10 @@ def wg_port():
 
 def transport():
     require(not active(BASE),'Stop both hosts first, then configure identical settings on both.')
-    value=int(input('WireGuard UDP port ['+str(wg_port())+']: ').strip() or wg_port())
+    value=int(ask('WireGuard UDP port ['+str(wg_port())+']: ').strip() or wg_port())
     require(1024<=value<=65535 and value not in (4500,13128,13129,18787,19443,19444),'Invalid or reserved UDP port')
     require(not run('ss','-H','-lun','sport','=',':'+str(value)),'Port in use')
-    mode=input('IPsec encapsulation (udp / esp): ').strip()
+    mode=ask('IPsec encapsulation (udp / esp): ').strip()
     require(mode in ('udp','esp'),'Choose udp or esp')
     previous=text(SW)
     require('encap = ' in previous and yes('Apply on this stopped host? Update both firewalls before starting.'),'Canceled')
@@ -1767,13 +1886,16 @@ def audit():
     for t,ch,v in rules(rows):
         require([t,ch,v] in owned,'Firewall state differs, restart HiTunnel')
         ipt(t,'-C',ch,*v)
-    print('Checked keys, permissions and firewall rules. IPsec installed:',installed())
-    if iran and any(src=='0.0.0.0/0' for _,_,src in rows): print('Warning: unrestricted IPv4 clients')
+    section('Security audit')
+    field('Keys and firewall','Checked',32)
+    up=installed()
+    field('IPsec','Installed' if up else 'Unavailable',32 if up else 31)
+    if iran and any(src=='0.0.0.0/0' for _,_,src in rows): print(color(' Warning: unrestricted IPv4 clients',33))
     tools_status()
 
 def uninstall():
     require(not integrations() and not options().get('bridge'),'Remove bridge and managed Git and service proxy settings first')
-    require(input('Stop and remove HiTunnel, keeping backup and shared packages? Type REMOVE: ')=='REMOVE','Canceled')
+    require(ask('Stop and remove HiTunnel, keeping backup and shared packages? Type REMOVE: ')=='REMOVE','Canceled')
     backup()
     if (UNIT/TIMER).exists(): service('disable','--now',TIMER)
     stop()
@@ -1786,7 +1908,7 @@ def uninstall():
     if alias.is_symlink() and Path(os.readlink(alias))==BIN: alias.unlink()
     BIN.unlink(missing_ok=True)
     shutil.rmtree(D)
-    print('Removed HiTunnel. Backups, shared packages and AppArmor local settings kept.')
+    notice('Removed HiTunnel. Backups, shared packages and AppArmor local settings kept.','OK')
     raise SystemExit(0)
 
 def tools_menu():
@@ -1795,7 +1917,7 @@ def tools_menu():
            ('Security audit',audit),('MTU',tune_mtu),('Toggle watchdog',watchdog),
            ('IPsec transport / WireGuard UDP port',transport),('Show IKE secret',lambda:ike_secret(True)),('Rotate IKE secret',ike_secret)]
     if iran: items.append(('DDNS client',ddns))
-    items.extend([('Panel / client help',lambda:print('Use the Iran public IP and the same application port on both servers. Bind the exit application to both tunnel IPs. Never forward SSH or panel admin ports.')),
+    items.extend([('Panel / client help',lambda:notice('Use the Iran public IP and the same application port on both servers. Bind the exit application to both tunnel IPs. Never forward SSH or panel admin ports.','WARNING')),
                   ('Uninstall',uninstall)])
     page('Services and maintenance',items)
 
@@ -1808,7 +1930,9 @@ def ensure_command():
 
 def live_upgrade():
     import hashlib
-    if hashlib.sha256(BIN.read_bytes()).hexdigest() in (
+    current=hashlib.sha256(BIN.read_bytes()).hexdigest()
+    ui_only=current=='1c6969db10420c7aa3911df6c1362dd75b75bc27536364a16f8411d45c0f9714'
+    if ui_only or current in (
         'c3f75102f06d2f284a29216fc6ad0ad922021cbfa5ea4fcb8307c527bcc37a83',
         'b4cfce5c55c6cc14509198394075a7a3a1b6bd6ea7e0b6c9f65f6ac0a6ab528e',
         '3690fdfe340a18835267ba6128b5a088c0f2e86a94e05e854ac931882bacd8c9',
@@ -1820,7 +1944,7 @@ def live_upgrade():
         ZoneInfo('Asia/Tehran')
         saved=backup()
         ensure_command()
-        refresh=iran and active(MON)
+        refresh=not ui_only and iran and active(MON)
         put(BIN,Path(__file__).read_text(),0o755)
         if refresh:
             try:
@@ -1831,11 +1955,11 @@ def live_upgrade():
                 put(BIN,(saved/BIN.relative_to('/')).read_text(),0o755)
                 service('restart',MON)
                 raise
-        print('HiTunnel',VERSION,'installed. Tunnel interfaces preserved.')
+        notice('HiTunnel '+VERSION+' installed. Tunnel interfaces preserved.','OK')
         return
     if BIN.read_bytes()==Path(__file__).read_bytes():
         ensure_command()
-        print('Already installed.')
+        notice('Already installed.','OK')
         return
     require(hashlib.sha256(BIN.read_bytes()).hexdigest() in ('8824be4527f7b6c6e61048584929cd9a875501f9df467772fa33ac2068c98274','0011497c9a01b92efb56a73117a39747af1a6f50dc71d3ffdf06198979b6357a','8b14bddf172f74002d8841e774357421d1032aeb92ddabca60931bfff88d5d0d','5a2c9a87c75b410edb7cb86559630ab1b9c2aead06e9bc91719518a01e5730c1'),'Expected stock 2.0.1, 2.1.0, 2.2.0 or 2.3.0. No changes made.')
     verify()
@@ -1862,7 +1986,7 @@ def live_upgrade():
         if refresh: service('restart',MON)
         if refresh_worker: service('restart',WORKER)
         raise
-    print('HiTunnel',VERSION,'installed. Tunnel interfaces preserved.')
+    notice('HiTunnel '+VERSION+' installed. Tunnel interfaces preserved.','OK')
 
 def main():
     cmd=sys.argv[1] if len(sys.argv)>1 else ('menu' if Path(__file__).resolve()==BIN else 'install')
@@ -1871,6 +1995,19 @@ def main():
         return
     if cmd in ('-h','--help','help'):
         print(__doc__)
+        if sys.stdout.isatty():
+            section('Commands')
+            for name,commands in [
+                ('Setup','setup install code finish'),
+                ('Control','start stop restart enable disable menu'),
+                ('Diagnostics','status test check audit traffic services'),
+                ('Quality','history [1|24|168]'),
+                ('Forwarding','ports clients client-port mode wg|gre|auto|off'),
+                ('Proxy','proxy proxy-test proxy-mode auto|wg|gre|off'),
+                ('Webhooks','hooks hooks-managed origin|edge|disable'),
+                ('Maintenance','tools backup backups update')]:
+                field(name,commands)
+            return
         print('history [1|24|168] | traffic | services | backups | setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | client-port | tools | proxy | proxy-mode auto|wg|gre|off | proxy-test | hooks | hooks-managed origin|edge|disable | audit | mode wg|gre|auto|off | enable | disable | backup')
         return
     if cmd=='_serve':

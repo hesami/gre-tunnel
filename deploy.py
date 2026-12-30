@@ -2,6 +2,23 @@
 """Optional controller for local Windows, Linux or macOS. No passwords or secrets on argv."""
 import ipaddress, json, re, shlex, subprocess, sys
 from pathlib import Path
+import os, textwrap
+
+# The SSH controller also runs on Windows, without Linux-only modules.
+def highlight(value):
+    if sys.stdout.isatty() and os.getenv('TERM')!='dumb' and 'NO_COLOR' not in os.environ:
+        return f'\033[1;36m{value}\033[0m'
+    return value
+
+def ask(question):
+    return input(highlight('\n > '+question))
+
+def field(label,value):
+    print(' '+highlight(label.ljust(18))+'  '+value)
+
+def notice(message,kind='INFO'):
+    print(textwrap.fill('['+kind+'] '+message,width=72,subsequent_indent='  '))
+
 
 REMOTE="""import sys,tempfile,subprocess,os
 os.umask(0o077)
@@ -19,7 +36,8 @@ def remote(host,args):
     command=prefix+'/usr/bin/python3 -I -c '+shlex.quote(REMOTE)
     py=Path(__file__).with_name('dualpath.py').read_bytes()
     data=str(len(py)).encode()+b'\n'+py+json.dumps(args).encode()
-    print(host,args['step'],'...',flush=True)
+    field(args['step'].title(),host)
+    sys.stdout.flush()
     result=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no','-o','ConnectTimeout=15',host,command],input=data,capture_output=True,timeout=1200)
     rows=result.stdout.decode(errors='replace').splitlines()
     if result.returncode or not rows or not rows[-1].startswith('DP-RESULT '):
@@ -31,11 +49,12 @@ def remote(host,args):
     return json.loads(rows[-1][10:])
 
 def main():
-    print('HiTunnel | SSH deployment | no SSH passwords are collected')
-    exit_host=input('Exit SSH alias or root@IP: ').strip()
-    iran_host=input('Iran SSH alias or root@IP: ').strip()
-    ext=str(ipaddress.IPv4Address(input('Exit public IPv4: ').strip()))
-    ir=str(ipaddress.IPv4Address(input('Iran public IPv4: ').strip()))
+    print(highlight('\n HiTunnel / SSH deployment\n'+'='*42))
+    notice('No SSH passwords are collected.')
+    exit_host=ask('Exit SSH alias or root@IP: ').strip()
+    iran_host=ask('Iran SSH alias or root@IP: ').strip()
+    ext=str(ipaddress.IPv4Address(ask('Exit public IPv4: ').strip()))
+    ir=str(ipaddress.IPv4Address(ask('Iran public IPv4: ').strip()))
     if ext==ir or exit_host==iran_host: raise ValueError('Expected two distinct servers')
     e=dict(role='turkey',local=ext,remote=ir,consent=True,step='probe')
     i=dict(role='iran',local=ir,remote=ext,consent=True,step='probe')
@@ -46,19 +65,20 @@ def main():
     if not resume and left['paired']!=right['paired']: raise ValueError('Mixed setup. Check backups before continuing.')
     fresh=not left['paired']
     if fresh and not resume:
-        items=input('Application ports or none, e.g. tcp/18443,udp/20000: ').lower().replace(' ','').split(',')
+        items=ask('Application ports or none, e.g. tcp/18443,udp/20000: ').lower().replace(' ','').split(',')
         if items==['none']: items=[]
-        clients=[str(ipaddress.IPv4Network(x.strip())) for x in input('Allowed clients (IPv4 or CIDRs): ').split(',')] if items else []
+        clients=[str(ipaddress.IPv4Network(x.strip())) for x in ask('Allowed clients (IPv4 or CIDRs): ').split(',')] if items else []
         if '0.0.0.0/0' in clients: raise ValueError('Use explicit client addresses in SSH deployment.')
         e.update(items=items)
         i.update(items=items,clients=clients)
-        print(items,clients)
+        field('Ports',', '.join(items) or 'None')
+        field('Allowed clients',', '.join(clients) or 'None')
     elif not resume:
         if left['pub']!=right['peer'] or right['pub']!=left['peer'] or left['ports']!=right['ports']:
             raise ValueError('Existing peer keys or application ports do not match.')
-        print('Upgrade existing pair. Preserve keys, mode, ports and allowed IPs.')
-    print('Dedicated strongSwan required. Install packages, configure AppArmor and firewall, enable forwarding on Iran if needed, start/restart both servers’ HiTunnel services and enable boot.')
-    if input('Type INSTALL to proceed: ').strip()!='INSTALL': return
+        notice('Upgrade existing pair. Preserve keys, mode, ports and allowed IPs.')
+    notice('Dedicated strongSwan required. Install packages, configure AppArmor and firewall, enable forwarding on Iran if needed, start/restart both servers’ HiTunnel services and enable boot.','WARNING')
+    if ask('Type INSTALL to proceed: ').strip()!='INSTALL': return
     if not resume:
         left=remote(exit_host,dict(e,step='prepare',fresh=fresh))
     right=remote(iran_host,dict(i,step='prepare',fresh=bool(fresh and not resume),peer=left['pub'],return_key=bool(resume)))
@@ -66,7 +86,7 @@ def main():
         remote(exit_host,dict(e,step='finish',peer=right['pub'],secret=right.pop('secret'),target=left['pub']))
     remote(exit_host,dict(e,step='activate'))
     remote(iran_host,dict(i,step='activate'))
-    print('Both services started. Verify the end-to-end connection with your own client.')
+    notice('Both services started. Verify the end-to-end connection with your own client.','OK')
 if __name__=='__main__':
     try: main()
     except (ValueError,OSError,RuntimeError,subprocess.SubprocessError,KeyError,EOFError) as e: sys.exit(str(e))
