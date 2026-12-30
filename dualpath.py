@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='3.1.0'
+VERSION='3.2.0'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -435,11 +435,13 @@ def down():
 def installed():
     out=run('swanctl','--list-sas','--ike','dualpath',check=False)
     return 'ESTABLISHED' in out and any('dp-child:' in x and 'INSTALLED' in x for x in out.splitlines())
-def measure(k,rows):
+def measure(k,rows,observed=None):
     if k=='gre' and not installed(): return None
     dest=addr(k,True)
     out=run('ping','-4','-n','-I',DEV[k],'-c','5','-i','0.4','-W','1','-w','5',dest,check=False)
     samples=[float(x) for x in re.findall(r'time[=<]([0-9.]+) ms',out)]
+    if observed is not None and (samples or 'packets transmitted' in out):
+        observed.append(samples[:5])
     if len(samples)<3: return None
     tcp=next((p for proto,p,_ in rows if proto=='tcp'),None)
     if tcp:
@@ -467,6 +469,68 @@ class Picker:
     def changed(self,now):
         self.bad=self.wins=0
         self.last=now
+HISTORY=Path('/var/lib/hitunnel/quality')
+
+def save_quality(now,route,scores,observed):
+    day=now//86400
+    HISTORY.mkdir(mode=0o700,parents=True,exist_ok=True)
+    path=HISTORY/f'{day}.jsonl'
+    if not path.exists():
+        for old in HISTORY.glob('*.jsonl'):
+            if old.stem.isdecimal() and int(old.stem)<day-7:
+                old.unlink(missing_ok=True)
+    with path.open('a') as f:
+        print(json.dumps([now,route,[[observed[k],scores[k] is not None] for k in NAMES]],separators=(',',':')),file=f)
+
+def history(hours=24):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    require(iran,'Run hitunnel history on Iran')
+    require(hours in (1,24,168),'Use history 1, 24 or 168')
+    zone=ZoneInfo('Asia/Tehran')
+    now=int(time.time())
+    start=now-hours*3600
+    buckets={}
+    latest=0
+    for day in range(start//86400,now//86400+1):
+        path=HISTORY/f'{day}.jsonl'
+        if not path.exists(): continue
+        with path.open() as f:
+            for line in f:
+                try:
+                    ts,route,results=json.loads(line)
+                    if not start<=ts<=now or len(results)!=2: continue
+                    label=datetime.fromtimestamp(ts,zone).strftime('%m-%d %H:00')
+                    for k,(samples,ok) in zip(NAMES,results):
+                        row=buckets.setdefault((label,k),[0,0,0,0,0,0,0])
+                        row[0]+=1
+                        row[1]+=route==k
+                        row[2]+=not ok
+                        if samples is None: continue
+                        row[3]+=5
+                        row[4]+=len(samples)
+                        row[5]+=sum(samples)
+                        row[6]=max([row[6]]+samples)
+                    latest=max(latest,ts)
+                except (ValueError,TypeError,OverflowError,OSError): continue
+    print('Tehran | Auto forwarding probes only | missing hours = no data')
+    if not buckets:
+        print('No samples. Check Auto mode and monitor status.')
+        return
+    print('Last sample:',datetime.fromtimestamp(latest,zone).strftime('%F %T'))
+    print('Hour          Path  Tests  Picked Failed  Loss   Avg ms  Max ms')
+    for (label,k),(tests,picked,failed,sent,received,total,peak) in sorted(buckets.items(),reverse=True):
+        loss=f'{100*(1-received/sent):.1f}%' if sent else '-'
+        avg=f'{total/received:.1f}' if received else '-'
+        high=f'{peak:.1f}' if received else '-'
+        print(f'{label}  {k:4} {tests:5} {picked:6} {failed:6} {loss:>6} {avg:>7} {high:>7}')
+    print('Picked = selected for new flows. Failed = path check failed, including TCP or IPsec.')
+
+def collect_quality(k,rows):
+    samples=[]
+    score=measure(k,rows,samples)
+    return score,samples[0] if samples else None
+
 def monitor():
     require(iran,'Monitor runs on Iran only')
     rows=ports()
@@ -477,7 +541,11 @@ def monitor():
         while True:
             mode=(D/'mode').read_text().strip()
             require(mode in ('auto','off',*NAMES),'Bad mode')
-            scores=dict(zip(NAMES,pool.map(lambda k:measure(k,rows),NAMES))) if mode=='auto' else dict.fromkeys(NAMES)
+            scores=dict.fromkeys(NAMES)
+            observed={}
+            if mode=='auto':
+                for k,result in zip(NAMES,pool.map(lambda k:collect_quality(k,rows),NAMES)):
+                    scores[k],observed[k]=result
             active=(RUN/'active').read_text().strip()
             now=time.monotonic()
             new=picker.choose(active,scores,mode,now)
@@ -493,6 +561,9 @@ def monitor():
                 print('new flows:',active,'->',new,'scores',scores,flush=True)
             put(RUN/'status',json.dumps(dict(time_utc=time.strftime('%FT%TZ',time.gmtime()),mode=mode,new_flows=new,scores=scores)))
             snapshot()
+            if mode=='auto':
+                try: save_quality(int(time.time()),new,scores,observed)
+                except OSError as exc: print('History write failed:',exc,flush=True)
             time.sleep(10)
 
 MAIN_UNIT="""[Unit]
@@ -1065,7 +1136,10 @@ def menu():
     monitor=[('Test both tunnels and latency',diagnose),('Recent logs',view_log),('Toggle watchdog',watchdog),
              ('Web dashboard',[('Enable / reset password',dashboard),('Disable',lambda:configure_worker('dashboard',False))])]
     if iran: monitor.extend([('Proxy connectivity',proxy_test),('Compare download speeds',lambda:proxy_test(True))])
-    items=[('Dashboard',[('Status',status),('Live traffic',traffic)]),
+    overview=[('Status',status),('Live traffic',traffic)]
+    if iran:
+        overview.append(('Quality history (Tehran)',[(label,lambda h=h:history(h)) for label,h in [('Last hour',1),('Last 24 hours',24),('Last 7 days',168)]]))
+    items=[('Dashboard',overview),
            ('Tunnel control',control),('Ports and access',settings),('Proxy management',proxy_menu),
            ('Connected services',connected),('Webhook relay',[('Status',tools_status),('Enable',hooks),('Disable',lambda:configure_worker('hooks',False))]),
            ('Firewall and security',security),('Monitoring and diagnostics',monitor),
@@ -1735,16 +1809,29 @@ def ensure_command():
 def live_upgrade():
     import hashlib
     if hashlib.sha256(BIN.read_bytes()).hexdigest() in (
+        'c3f75102f06d2f284a29216fc6ad0ad922021cbfa5ea4fcb8307c527bcc37a83',
         'b4cfce5c55c6cc14509198394075a7a3a1b6bd6ea7e0b6c9f65f6ac0a6ab528e',
         '3690fdfe340a18835267ba6128b5a088c0f2e86a94e05e854ac931882bacd8c9',
         '4d2a796259920a7bc64a3abbb8aaa0d366419008349b7e24ec409ff12f7d775c',
         'e1af889272c96fcb472830e3d5a73b424c8aed641e78624e7047fcd83e7c124f',
         '4b396c7820a577b1e403ee97e4ed484d3fc9aab8a8f02389d4570b32bcc6618b'):
         verify()
-        backup()
+        from zoneinfo import ZoneInfo
+        ZoneInfo('Asia/Tehran')
+        saved=backup()
         ensure_command()
+        refresh=iran and active(MON)
         put(BIN,Path(__file__).read_text(),0o755)
-        print('HiTunnel',VERSION,'installed without restarting services.')
+        if refresh:
+            try:
+                (RUN/'status').unlink(missing_ok=True)
+                service('restart',MON)
+                wait_monitor()
+            except BaseException:
+                put(BIN,(saved/BIN.relative_to('/')).read_text(),0o755)
+                service('restart',MON)
+                raise
+        print('HiTunnel',VERSION,'installed. Tunnel interfaces preserved.')
         return
     if BIN.read_bytes()==Path(__file__).read_bytes():
         ensure_command()
@@ -1784,7 +1871,7 @@ def main():
         return
     if cmd in ('-h','--help','help'):
         print(__doc__)
-        print('traffic | services | backups | setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | client-port | tools | proxy | proxy-mode auto|wg|gre|off | proxy-test | hooks | hooks-managed origin|edge|disable | audit | mode wg|gre|auto|off | enable | disable | backup')
+        print('history [1|24|168] | traffic | services | backups | setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | client-port | tools | proxy | proxy-mode auto|wg|gre|off | proxy-test | hooks | hooks-managed origin|edge|disable | audit | mode wg|gre|auto|off | enable | disable | backup')
         return
     if cmd=='_serve':
         require(os.geteuid()!=0,'Worker requires an unprivileged user')
@@ -1813,7 +1900,7 @@ def main():
     if cmd=='setup': return launch()
     if cmd=='install': return install()
     context(json.loads((D/'config').read_text()))
-    ops={'traffic':traffic,'services':connected,'backups':recovery,'proxy-mode':lambda:set_proxy_mode(sys.argv[2] if len(sys.argv)==3 else ''),'tools':tools_menu,'proxy':proxy_menu,'proxy-test':proxy_test,'hooks':hooks,'hooks-managed':dedicated_hooks,'audit':audit,'_health':health,'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
+    ops={'history':lambda:history(int(sys.argv[2]) if len(sys.argv)>2 else 24),'traffic':traffic,'services':connected,'backups':recovery,'proxy-mode':lambda:set_proxy_mode(sys.argv[2] if len(sys.argv)==3 else ''),'tools':tools_menu,'proxy':proxy_menu,'proxy-test':proxy_test,'hooks':hooks,'hooks-managed':dedicated_hooks,'audit':audit,'_health':health,'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
     require(cmd in ops,'See hitunnel help')
     ops[cmd]()
 
