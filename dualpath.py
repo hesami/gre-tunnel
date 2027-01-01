@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='3.5.0'
+VERSION='3.6.0'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -1442,12 +1442,23 @@ HTTPS_MAX_UPLOAD=2048
 HTTPS_DOWNLOAD=4096
 HTTPS_NAME='tunnel.codebin.pro'
 
+FEC_COUNT=5
+
+def parity(parts,width):
+    value=0
+    for part in parts:
+        require(len(part)==width,'Inconsistent shard')
+        value^=int.from_bytes(part,'big')
+    return value.to_bytes(width,'big')
+
+
 class HttpsSession:
     def __init__(self,host):
         import asyncio
         self.host=host
         self.connection=asyncio.create_task(connect_public(host,443))
         self.pending={}
+        self.groups={}
         self.sent=self.base=0
         self.buffer=bytearray()
         self.ready=asyncio.Event()
@@ -1481,8 +1492,22 @@ class HttpsSession:
         import asyncio
         self.last=time.monotonic()
         _,writer=await asyncio.shield(self.connection)
-        if action=='push':
+        if action in ('push','shard'):
             async with self.lock:
+                if action=='shard':
+                    require(0<=ack<=FEC_COUNT and HTTPS_PART<=len(data)<=HTTPS_MAX_UPLOAD,'Bad shard')
+                    require(0<=pos<=self.sent+48*HTTPS_MAX_UPLOAD,'Bad group')
+                    if pos<self.sent or pos in self.pending: return b'1'
+                    require(pos in self.groups or len(self.groups)<32,'Group limit')
+                    group=self.groups.setdefault(pos,{})
+                    if group: require(len(next(iter(group.values())))==len(data),'Bad width')
+                    group[ack]=data
+                    if len(group)<FEC_COUNT: return b'0'
+                    if FEC_COUNT in group:
+                        missing=next(i for i in range(FEC_COUNT) if i not in group)
+                        group[missing]=parity(group.values(),len(data))
+                    data=b''.join(group[i] for i in range(FEC_COUNT))
+                    del self.groups[pos]
                 # Only disjoint ranges from a single window can be outstanding.
                 require(data and pos<=self.sent+48*HTTPS_MAX_UPLOAD,'Invalid byte window')
                 if pos>=self.sent and not any(k<=pos<k+len(v) for k,v in self.pending.items()):
@@ -1493,7 +1518,7 @@ class HttpsSession:
                         writer.write(part)
                         self.sent+=len(part)
                     await writer.drain()
-            return b''
+            return b'1' if action=='shard' else b''
         if action=='put':
             # A lost HTTP response must never duplicate bytes on the TLS stream.
             async with self.lock:
@@ -1616,7 +1641,7 @@ async def https_exit(config):
                 sid,action,index,offset=meta.split()
                 require(re.fullmatch('[a-f0-9]{32}',sid),'Invalid session')
                 pos,ack=int(index),int(offset)
-                require(len(data)<=(HTTPS_MAX_UPLOAD if action=='push' else HTTPS_PART) and min(pos,ack)>=0,'Invalid length')
+                require(len(data)<=(HTTPS_MAX_UPLOAD if action in ('push','shard') else HTTPS_PART) and min(pos,ack)>=0,'Invalid length')
                 result=b''
                 if action=='close':
                     stream=sessions.pop(sid,None)
@@ -1646,18 +1671,22 @@ async def https_exit(config):
 class UploadWindow:
     """One controller per TLS stream. Reduce pressure after a slow or retried batch."""
     def __init__(self):
-        self.width=1024
-        self.workers=8
+        self.width=HTTPS_MAX_UPLOAD
+        self.workers=12
         self.limit=HTTPS_MAX_UPLOAD
         self.clean=0
+        self.repair=0
         self.probes=0
         self.retry_count=0
         self.position=0
 
     def sample(self,retries,elapsed):
         self.retry_count+=retries
-        if retries or elapsed>2:
-            if retries>=max(2,self.workers//2):
+        if retries: self.repair=3
+        elif self.repair: self.repair-=1
+        if retries or elapsed>1.35:
+            self.probes=0
+            if retries>=max(2,self.workers//3) or elapsed>2:
                 self.width=max(HTTPS_PART,self.width//2)
                 self.limit=self.width
                 self.workers=max(6,self.workers-2)
@@ -1688,50 +1717,73 @@ class HttpsRelay:
             self.edge_ctx=ssl.create_default_context()
             self.routes=RelayRoutes(config['cdn_edges'])
         self.slots=asyncio.Semaphore(20)
-        self.idle=[]
+        self.pool=config.get('edge_pool',False)
+        self.fec=config.get('fec',False)
+        self.idle={}
         self.reuse=config.get('reuse',False)
-        self.cooldown=0
+        self.cooldown={}
         self.next_start=0
-        self.rate=44
+        self.rate=56
 
-    def release(self,r,w):
-        if self.reuse and time.monotonic()>=self.cooldown and len(self.idle)<16 and not r.at_eof():
-            self.idle.append((r,w))
-            import asyncio
-            asyncio.get_running_loop().call_later(10,self.expire,r,w)
-        else: w.close()
+    def release(self,edge,r,w):
+        import asyncio
+        if len(self.idle)>=8 or time.monotonic()<self.cooldown.get(edge,0) or r.at_eof() or w.is_closing():
+            w.close()
+            return
+        timer=asyncio.get_running_loop().call_later(2,self.expire,w)
+        self.idle[w]=(edge,r,timer)
 
-    def expire(self,r,w):
-        if (r,w) in self.idle:
-            self.idle.remove((r,w))
+    def quarantine(self,edge):
+        self.cooldown[edge]=time.monotonic()+30
+        for w,(target,_,timer) in list(self.idle.items()):
+            if target==edge:
+                timer.cancel()
+                self.expire(w)
+
+    def expire(self,w):
+        if self.idle.pop(w,None) is not None: w.close()
+
+    def acquire(self,edge):
+        # Never send direct credentials on an edge connection.
+        for w in reversed(list(self.idle)):
+            target,r,timer=self.idle[w]
+            if target!=edge: continue
+            timer.cancel()
+            del self.idle[w]
+            if not r.at_eof() and not w.is_closing(): return r,w
             w.close()
 
     async def request(self,sid,action,pos=0,ack=0,data=b'',errors=None):
         import asyncio
-        tries={'close':1,'block':2}.get(action,5)
-        if action=='push': tries=1 if len(data)>HTTPS_PART else 12
+        tries={'close':1,'block':2,'shard':1}.get(action,5)
+        alternate=bool(self.routes and action=='push' and len(data)>HTTPS_PART)
+        if action=='push':
+            tries=2 if alternate else 1
+            if len(data)<=HTTPS_PART: tries=12
         previous=False
         for attempt in range(tries):
             # Limit fresh connections shared by all active uploads.
-            if action=='push':
+            if action in ('push','shard'):
                 now=time.monotonic()
                 scheduled=max(now,self.next_start)
                 self.next_start=scheduled+1/self.rate
                 await asyncio.sleep(scheduled-now)
             reused=False
             try:
-                async with self.slots,asyncio.timeout(1.35 if action=='push' and attempt<2 else 3):
+                # Retry the same offset on another path before splitting the payload.
+                timeout=1.35 if action=='push' and attempt<2 else 3
+                if (action=='shard' and not errors) or (alternate and not attempt): timeout=.65
+                async with self.slots,asyncio.timeout(timeout):
                     edge=self.routes.choose(previous) if self.routes else None
                     previous=edge
                     started=time.monotonic()
                     host=self.cdn if edge else HTTPS_NAME
-                    keep=not edge and self.reuse and time.monotonic()>=self.cooldown and not attempt
-                    while keep and self.idle:
-                        r,w=self.idle.pop()
-                        if not r.at_eof() and not w.is_closing():
-                            reused=True
-                            break
-                        w.close()
+                    eligible=self.pool and action in ('push','shard') if edge else self.reuse
+                    keep=eligible and started>=self.cooldown.get(edge,0) and not attempt
+                    pair=self.acquire(edge) if keep else None
+                    if pair:
+                        r,w=pair
+                        reused=True
                     else:
                         r,w=await asyncio.open_connection(edge or c['REMOTE_IP'],443,ssl=self.edge_ctx if edge else self.ctx,server_hostname=host,limit=8192)
                     try:
@@ -1760,7 +1812,7 @@ class HttpsRelay:
                         if self.routes and (data or len(result)>2 or action=='open'):
                             self.routes.sample(edge,time.monotonic()-started,len(data)+len(result))
                         if keep and b'connection: close' not in response.lower():
-                            self.release(r,w)
+                            self.release(edge,r,w)
                             w=None
                         return result
                     finally:
@@ -1768,7 +1820,7 @@ class HttpsRelay:
             except (OSError,asyncio.IncompleteReadError,asyncio.LimitOverrunError):
                 if self.routes: self.routes.sample(edge,0,0,True)
                 if errors is not None: errors.append(1)
-                if reused: self.cooldown=time.monotonic()+60
+                if reused: self.quarantine(edge)
                 await asyncio.sleep(.08*(attempt+1))
         raise OSError('HTTPS relay unavailable')
 
@@ -1781,6 +1833,34 @@ class HttpsRelay:
             await self.send_part(sid,pos,data[:mid],errors)
             await self.send_part(sid,pos+mid,data[mid:],errors)
 
+    async def send_group(self,sid,pos,data,errors):
+        import asyncio
+        width=len(data)//FEC_COUNT
+        parts=[data[i:i+width] for i in range(0,len(data),width)]
+        parts.append(parity(parts,width))
+        # Only a committed group is acknowledged. A late shard is idempotent.
+        missing=list(range(len(parts)))
+        for attempt in range(6):
+            tasks={asyncio.create_task(self.request(sid,'shard',pos,i,parts[i],errors)):i
+                   for i in missing}
+            missing=[]
+            try:
+                waiting=set(tasks)
+                while waiting:
+                    done,waiting=await asyncio.wait(waiting,return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        try: result=task.result()
+                        except OSError: missing.append(tasks[task])
+                        else:
+                            if result==b'1': return
+                            if result!=b'0': raise OSError('Invalid shard response')
+            finally:
+                for task in tasks: task.cancel()
+                await asyncio.gather(*tasks,return_exceptions=True)
+            if not missing: raise OSError('Missing group acknowledgement')
+            await asyncio.sleep(.08*(attempt+1))
+        raise OSError('FEC group unavailable')
+
     async def upload(self,sid,reader,window):
         import asyncio
         # Track the contiguous acknowledged prefix, even when later pieces finish first.
@@ -1790,19 +1870,25 @@ class HttpsRelay:
         read=None
         eof=False
         completed=failures=0
-
-        async def transmit(pos,data):
+        durations=[]
+        read_width=0
+        async def transmit(pos,data,group):
             errors=[]
             started=time.monotonic()
-            await self.send_part(sid,pos,data,errors)
+            send=self.send_group if group else self.send_part
+            await send(sid,pos,data,errors)
             return len(errors),time.monotonic()-started
 
         try:
             while not eof or pending:
                 # The peer accepts at most 48 full-sized pieces beyond a missing byte.
-                if (not eof and read is None and len(pending)<window.workers
+                free=window.workers-sum(item[2] for item in pending.values())
+                protect=getattr(self,'fec',False) and window.repair
+                if (not eof and read is None and free>=(FEC_COUNT+1 if protect else 1)
                         and offset-window.position<32*HTTPS_MAX_UPLOAD):
-                    read=asyncio.create_task(asyncio.wait_for(reader.read(window.width),600))
+                    read_width=window.width
+                    size=read_width*FEC_COUNT if protect else read_width
+                    read=asyncio.create_task(asyncio.wait_for(reader.read(size),600))
                 waiting=list(pending)
                 if read: waiting.append(read)
                 done,_=await asyncio.wait(waiting,return_when=asyncio.FIRST_COMPLETED)
@@ -1811,21 +1897,28 @@ class HttpsRelay:
                     data=read.result()
                     read=None
                     if data:
-                        pending[asyncio.create_task(transmit(offset,data))]=(offset,len(data))
-                        offset+=len(data)
+                        group=len(data)==read_width*FEC_COUNT
+                        step=len(data) if group else read_width
+                        for i in range(0,len(data),step):
+                            part=data[i:i+step]
+                            task=asyncio.create_task(transmit(offset,part,group))
+                            pending[task]=(offset,len(part),FEC_COUNT+1 if group else 1)
+                            offset+=len(part)
                     else: eof=True
                 for task in done:
                     retries,elapsed=task.result()
-                    pos,length=pending.pop(task)
+                    pos,length,weight=pending.pop(task)
                     confirmed[pos]=length
                     while window.position in confirmed:
                         window.position+=confirmed.pop(window.position)
                     failures+=retries
-                    completed+=1
+                    completed+=weight
+                    durations.extend([elapsed]*weight)
                     if completed>=window.workers or (eof and not pending):
-                        window.sample(failures,elapsed)
+                        window.sample(failures,sorted(durations)[(len(durations)-1)*9//10])
+                        durations.clear()
                         if failures>1: self.rate=max(20,self.rate-5)
-                        elif not failures: self.rate=min(48,self.rate+3)
+                        elif not failures: self.rate=min(64,self.rate+3)
                         completed=failures=0
             window.retry_count+=failures
         finally:

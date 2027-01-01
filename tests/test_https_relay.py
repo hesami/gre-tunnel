@@ -263,3 +263,89 @@ def test_cdn():
     assert routes.choose('1.1.1.1') is None
 
 test_cdn()
+
+async def test_alternate_push():
+    relay=object.__new__(d.HttpsRelay)
+    relay.routes=d.RelayRoutes(['1.1.1.1'])
+    relay.routes.cost[None]=1
+    relay.next_start=0
+    relay.rate=56
+    relay.slots=asyncio.Semaphore(1)
+    relay.reuse=False
+    relay.pool=False
+    relay.edge_ctx=relay.ctx=None
+    relay.cdn='cdn.example'
+    errors=[]
+    with patch.dict(d.c,REMOTE_IP='192.0.2.1'),patch.object(asyncio,'open_connection',AsyncMock(side_effect=OSError)) as dial:
+        try: await relay.request('0'*32,'push',0,0,b'x'*2048,errors)
+        except OSError: pass
+        else: raise AssertionError('missing failure')
+        assert [a.args[0] for a in dial.await_args_list]==['1.1.1.1','192.0.2.1']
+        assert len(errors)==2
+
+asyncio.run(test_alternate_push())
+
+async def test_repairs():
+    source=asyncio.StreamReader()
+    received=bytearray()
+    out=AsyncMock()
+    out.write=received.extend
+    out.close=lambda:None
+    with patch.object(d,'connect_public',AsyncMock(return_value=(source,out))):
+        session=d.HttpsSession('example.org')
+        try:
+            relay=object.__new__(d.HttpsRelay)
+            relay.fec=True
+            relay.rate=56
+            calls={}
+            async def send(sid,action,pos,index,data,errors):
+                if action=='shard':
+                    calls[pos,index]=calls.get((pos,index),0)+1
+                    if index in losses and calls[pos,index]==1:
+                        errors.append(1)
+                        raise OSError('dropped')
+                    await asyncio.sleep(.001 if index==0 else 0)
+                return await session.exchange(action,pos,index,data)
+            relay.request=send
+            expected=bytearray()
+            for losses in [{i} for i in range(6)]+[{0,2},{1,3,5}]:
+                data=d.os.urandom(5*2048)
+                pos=len(expected)
+                expected.extend(data)
+                await relay.send_group('id',pos,data,[])
+                assert received==expected
+                assert await session.exchange('shard',pos,0,data[:2048])==b'1'
+                if len(losses)==1: assert all(calls[pos,i]==1 for i in range(6))
+            window=d.UploadWindow()
+            window.position=len(expected)
+            window.sample(1,.3)
+            losses={2}
+            reader=asyncio.StreamReader()
+            payload=d.os.urandom(300117)
+            expected.extend(payload)
+            reader.feed_data(payload)
+            reader.feed_eof()
+            await asyncio.wait_for(relay.upload('id',reader,window),5)
+            assert received==expected and not session.groups and not session.pending
+            assert window.retry_count>1 and window.position==len(expected)
+        finally: session.close()
+
+async def test_edge_pool():
+    from unittest.mock import Mock
+    relay=object.__new__(d.HttpsRelay)
+    relay.idle={}
+    relay.cooldown={}
+    r=asyncio.StreamReader()
+    w=Mock()
+    w.is_closing.return_value=False
+    relay.release('a',r,w)
+    assert relay.acquire('b') is None and relay.acquire(None) is None
+    assert relay.acquire('a')==(r,w)
+    relay.release('a',r,w)
+    relay.quarantine('a')
+    assert not relay.idle and w.close.called
+    relay.release('a',r,w)
+    assert not relay.idle
+
+asyncio.run(test_repairs())
+asyncio.run(test_edge_pool())
