@@ -96,3 +96,91 @@ def check_menu():
         else: raise AssertionError('Replaced an unmanaged override')
 
 check_menu()
+
+async def test_slow_part():
+    # Deliver later parts while the first one is still awaiting its response.
+    data=bytes(range(256))*1024
+    reader=asyncio.StreamReader()
+    reader.feed_data(data)
+    reader.feed_eof()
+    relay=object.__new__(d.HttpsRelay)
+    relay.rate=44
+    window=d.UploadWindow()
+    sent={}
+    gate=asyncio.Event()
+    async def send(sid,pos,part,errors):
+        if pos==0: await asyncio.wait_for(gate.wait(),2)
+        if pos>=8192: gate.set()
+        assert pos not in sent and pos-window.position<=48*d.HTTPS_MAX_UPLOAD
+        sent[pos]=part
+    relay.send_part=send
+    await relay.upload('test',reader,window)
+    assert window.position==len(data)
+    assert b''.join(sent[i] for i in sorted(sent))==data
+
+async def check_failover():
+    from unittest.mock import Mock
+    header=b'CONNECT gitlab.com:443 HTTP/1.1\r\n\r\n'
+    for reply in [b'',b'HTTP/1.1 502 Bad Gateway\r\n\r\n',b'HTTP/1.1 200 OK\r\n\r\n']:
+        writer=Mock()
+        writer.drain=AsyncMock()
+        reader=asyncio.StreamReader()
+        reader.feed_data(reply)
+        reader.feed_eof()
+        with patch.object(d,'peer_link',AsyncMock(return_value=(reader,writer))):
+            try: result=await d.primary_connect({},header)
+            except (OSError,asyncio.IncompleteReadError):
+                assert b'200' not in reply
+                writer.close.assert_called_once()
+            else:
+                assert b'200' in reply and result==(reader,writer,reply)
+                writer.close.assert_not_called()
+        writer.write.assert_called_once_with(header)
+
+asyncio.run(test_slow_part())
+asyncio.run(check_failover())
+
+async def test_worker_fallback():
+    import tempfile,os
+    from pathlib import Path
+    from unittest.mock import Mock
+    header=b'CONNECT gitlab.com:443 HTTP/1.1\r\n\r\n'
+    started=asyncio.Event()
+    callbacks=[]
+    async def monitor(route):
+        route['active']='gre'
+        started.set()
+        await asyncio.Future()
+    async def listen(fn,*a,**kw):
+        callbacks.append(fn)
+        return Mock(serve_forever=AsyncMock())
+    with tempfile.TemporaryDirectory() as tmp:
+        path=Path(tmp)
+        (path/'https.json').write_text('{}')
+        state=path/'status'
+        state.write_text('{"proxy_mode":"auto"}')
+        fallback=AsyncMock()
+        async def open_fallback(host,reader,writer):
+            assert host=='gitlab.com'
+            assert await reader.read()==b'untouched'
+        fallback.serve.side_effect=open_fallback
+        with patch.dict(os.environ,{'CREDENTIALS_DIRECTORY':tmp}), patch.object(d,'iran',True,create=True), \
+             patch.object(d,'VIEW',state),patch.object(d,'HttpsRelay',return_value=fallback), \
+             patch.object(d,'monitor_proxy',monitor),patch.object(asyncio,'start_server',listen), \
+             patch.object(d,'peer_link',AsyncMock(side_effect=ConnectionRefusedError)) as dial:
+            task=asyncio.create_task(d.worker({'proxy':True}))
+            await asyncio.wait_for(started.wait(),2)
+            try:
+                for mode in ('auto','auto','wg','off'):
+                    state.write_text(d.json.dumps({'proxy_mode':mode}))
+                    r=asyncio.StreamReader()
+                    r.feed_data(header+b'untouched')
+                    r.feed_eof()
+                    await callbacks[0](r,Mock())
+                assert fallback.serve.await_count==2
+                assert dial.await_count==3
+            finally:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+
+asyncio.run(test_worker_fallback())

@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='3.4.0'
+VERSION='3.4.1'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -1362,7 +1362,7 @@ async def monitor_proxy(route):
             if not any(v is not None for v in scores.values()): best='off'
             route.update(active=best,scores=scores)
             print('Proxy TLS ms:',scores,'preferred:',best,flush=True)
-        await asyncio.sleep(60 if mode=='auto' else 5)
+        await asyncio.sleep((15 if route['active']=='off' else 45) if mode=='auto' else 5)
 
 async def peer_link(port,proxy_route=None):
     import asyncio
@@ -1384,6 +1384,24 @@ async def peer_link(port,proxy_route=None):
             if port==13129: print('Proxy peer failed:',k,type(err).__name__,flush=True)
             continue
     raise OSError('Both paths unavailable')
+
+async def primary_connect(route,header):
+    """Only hand off a CONNECT after the exit has acknowledged it."""
+    import asyncio
+    upstream=None
+    try:
+        # A stale probe must not block a new request for two full peer timeouts.
+        async with asyncio.timeout(2.5):
+            remote,upstream=await peer_link(13129,route)
+            upstream.write(header)
+            await upstream.drain()
+            reply=await remote.readuntil(b'\r\n\r\n')
+            if reply.split()[:2]!=[b'HTTP/1.1',b'200']:
+                raise OSError('Primary CONNECT failed')
+            return remote,upstream,reply
+    except BaseException:
+        if upstream: upstream.close()
+        raise
 
 async def pump(reader,writer):
     import asyncio
@@ -1548,7 +1566,7 @@ async def https_exit(config):
 class UploadWindow:
     """One controller per TLS stream. Reduce pressure after a slow or retried batch."""
     def __init__(self):
-        self.width=HTTPS_PART
+        self.width=1024
         self.workers=8
         self.limit=HTTPS_MAX_UPLOAD
         self.clean=0
@@ -1569,10 +1587,10 @@ class UploadWindow:
         else:
             self.clean+=1
             self.probes+=1
-            if self.probes>=8:
+            if self.probes>=5:
                 self.limit=HTTPS_MAX_UPLOAD
                 self.probes=0
-            if self.clean>=2:
+            if self.clean>=1:
                 self.width=min(self.limit,self.width*2)
                 self.workers=min(16,self.workers+2)
                 self.clean=0
@@ -1587,7 +1605,7 @@ class HttpsRelay:
         self.reuse=config.get('reuse',False)
         self.cooldown=0
         self.next_start=0
-        self.rate=32
+        self.rate=44
 
     def release(self,r,w):
         if self.reuse and time.monotonic()>=self.cooldown and len(self.idle)<16 and not r.at_eof():
@@ -1614,7 +1632,7 @@ class HttpsRelay:
                 await asyncio.sleep(scheduled-now)
             reused=False
             try:
-                async with self.slots,asyncio.timeout(1.2 if action=='push' and attempt<3 else 3):
+                async with self.slots,asyncio.timeout(1.35 if action=='push' and attempt<2 else 3):
                     keep=self.reuse and time.monotonic()>=self.cooldown and not attempt
                     while keep and self.idle:
                         r,w=self.idle.pop()
@@ -1660,58 +1678,54 @@ class HttpsRelay:
 
     async def upload(self,sid,reader,window):
         import asyncio
-        from collections import deque
-        pos=window.position
-        pending=deque()
+        # Track the contiguous acknowledged prefix, even when later pieces finish first.
+        offset=window.position
+        pending={}
+        confirmed={}
+        read=None
+        eof=False
+        completed=failures=0
 
-        available=asyncio.Condition()
-        active=0
-        async def transmit(offset,piece):
-            nonlocal active
+        async def transmit(pos,data):
             errors=[]
-            async with available:
-                await available.wait_for(lambda:active<window.workers)
-                active+=1
-            try:
-                await self.send_part(sid,offset,piece,errors)
-                return len(errors)
-            finally:
-                async with available:
-                    active-=1
-                    available.notify_all()
-
-        async def finish():
-            tasks,started,length=pending[0]
-            results=await asyncio.gather(*tasks)
-            pending.popleft()
-            window.position+=length
-            window.sample(sum(results),time.monotonic()-started)
-            self.rate=max(16,self.rate-4) if any(results) else min(56,self.rate+2)
+            started=time.monotonic()
+            await self.send_part(sid,pos,data,errors)
+            return len(errors),time.monotonic()-started
 
         try:
-            while True:
-                width=window.width
-                read=asyncio.create_task(reader.read(window.workers*width))
-                try:
-                    if pending:
-                        done,_=await asyncio.wait([read],timeout=.002)
-                        if not done:
-                            while pending: await finish()
-                    data=await asyncio.wait_for(read,600)
-                finally:
-                    if not read.done(): read.cancel()
-                if not data: break
-                tasks=[asyncio.create_task(transmit(pos+i,data[i:i+width]))
-                       for i in range(0,len(data),width)]
-                pending.append((tasks,time.monotonic(),len(data)))
-                pos+=len(data)
-                # Never read ahead past the exit's bounded reorder buffer.
-                if len(pending)>=3 or len(data)<window.workers*width:
-                    await finish()
-                while pending and all(t.done() for t in pending[0][0]): await finish()
-            while pending: await finish()
+            while not eof or pending:
+                # The peer accepts at most 48 full-sized pieces beyond a missing byte.
+                if (not eof and read is None and len(pending)<window.workers
+                        and offset-window.position<32*HTTPS_MAX_UPLOAD):
+                    read=asyncio.create_task(asyncio.wait_for(reader.read(window.width),600))
+                waiting=list(pending)
+                if read: waiting.append(read)
+                done,_=await asyncio.wait(waiting,return_when=asyncio.FIRST_COMPLETED)
+                if read in done:
+                    done.remove(read)
+                    data=read.result()
+                    read=None
+                    if data:
+                        pending[asyncio.create_task(transmit(offset,data))]=(offset,len(data))
+                        offset+=len(data)
+                    else: eof=True
+                for task in done:
+                    retries,elapsed=task.result()
+                    pos,length=pending.pop(task)
+                    confirmed[pos]=length
+                    while window.position in confirmed:
+                        window.position+=confirmed.pop(window.position)
+                    failures+=retries
+                    completed+=1
+                    if completed>=window.workers or (eof and not pending):
+                        window.sample(failures,elapsed)
+                        if failures>1: self.rate=max(20,self.rate-5)
+                        elif not failures: self.rate=min(48,self.rate+3)
+                        completed=failures=0
+            window.retry_count+=failures
         finally:
-            outstanding=[task for tasks,_,_ in pending for task in tasks]
+            outstanding=list(pending)
+            if read: outstanding.append(read)
             for task in outstanding: task.cancel()
             await asyncio.gather(*outstanding,return_exceptions=True)
 
@@ -1722,22 +1736,30 @@ class HttpsRelay:
             offset=0
             batch=1
             width=HTTPS_DOWNLOAD
+            clean=0
             while True:
                 action='block' if width==HTTPS_DOWNLOAD else 'get'
                 replies=await asyncio.gather(*(self.request(sid,action,offset+i*width,offset)
                                                for i in range(batch)),return_exceptions=True)
-                if any(isinstance(r,Exception) for r in replies):
-                    if width==HTTPS_PART: raise OSError('HTTPS download interrupted')
-                    # Retry from the last acknowledged byte, without replaying TLS data.
-                    width,batch=HTTPS_PART,1
-                    continue
                 for reply in replies:
+                    if isinstance(reply,BaseException):
+                        if width==HTTPS_PART: raise OSError('HTTPS download interrupted')
+                        # Keep the contiguous prefix. Only the gap needs a smaller read.
+                        width,batch,clean=HTTPS_PART,1,0
+                        break
                     require(len(reply)>=2,'Missing response')
                     writer.write(reply[2:])
                     offset+=len(reply)-2
+                    if reply[0]:
+                        await writer.drain()
+                        return
+                else:
+                    batch=max(1,replies[-1][1])
+                    if width==HTTPS_PART and len(replies[-1])>2:
+                        clean+=1
+                        if clean>=3:
+                            width,batch=HTTPS_DOWNLOAD,1
                 await writer.drain()
-                if replies[-1][0]: return
-                batch=max(1,replies[-1][1])
         tasks=[]
         try:
             await self.request(sid,'open',HTTPS_HOSTS.index(host))
@@ -1801,16 +1823,24 @@ async def worker(opt):
                 remote,upstream=await asyncio.wait_for(asyncio.open_connection('127.0.0.1',opt['hooks']),5)
             else:
                 header=None
-                if kind=='client' and relay and route['active'] not in NAMES:
-                    state=json.loads(text(VIEW) or '{}')
-                    if state.get('proxy_mode')=='auto':
-                        header=await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),15)
-                        host,port,_=proxy_request(header)
-                        if port==443 and host in HTTPS_HOSTS:
+                if kind=='client' and relay and json.loads(text(VIEW) or '{}').get('proxy_mode')=='auto':
+                    header=await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),15)
+                    host,port,_=proxy_request(header)
+                    if port==443 and host in HTTPS_HOSTS:
+                        if route['active'] in NAMES and time.monotonic()>=route.get('retry_at',{}).get(host,0):
+                            try:
+                                remote,upstream,reply=await primary_connect(route,header)
+                            except (OSError,asyncio.IncompleteReadError,asyncio.LimitOverrunError):
+                                route.setdefault('retry_at',{})[host]=time.monotonic()+5
+                                print('Primary CONNECT unavailable, using HTTPS fallback',flush=True)
+                            else:
+                                writer.write(reply)
+                        if upstream is None:
                             await relay.serve(host,reader,writer)
                             return
-                remote,upstream=await peer_link(13129 if kind=='client' else 19444,route)
-                if header: upstream.write(header)
+                if upstream is None:
+                    remote,upstream=await peer_link(13129 if kind=='client' else 19444,route)
+                    if header: upstream.write(header)
             tasks=[asyncio.create_task(pump(reader,upstream)),asyncio.create_task(pump(remote,writer))]
             try: await asyncio.gather(*tasks)
             finally:
@@ -2343,7 +2373,9 @@ def ensure_command():
 def live_upgrade():
     import hashlib
     current=hashlib.sha256(BIN.read_bytes()).hexdigest()
-    if current in ('1d0a514b8ec7a6df73b21e6c781f5eef6b0d94867203fe5cc8c5244b7d8c7990',
+    if current in ('039dd2165632b10eaf03147d9d189396a2268256cb2dedc1e0a02733ddbcb625',
+                    'a1564e77ec2c4eef5d4b86666d3426ce65dbea4c1a7ecd01a9984363a2360fb5',
+                    '1d0a514b8ec7a6df73b21e6c781f5eef6b0d94867203fe5cc8c5244b7d8c7990',
                     '3e5190b2e4e0b7658cceea4b011de22e8d86fc200012b88e51c564a9ef2352e9'):
         verify()
         saved=backup()
