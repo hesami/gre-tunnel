@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='3.3.0'
+VERSION='3.4.0'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -612,7 +612,7 @@ def backup():
     BACK.mkdir(parents=True,mode=0o700,exist_ok=True)
     dest=BACK/(time.strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(3))
     dest.mkdir(parents=True,mode=0o700)
-    for p in (BIN,UNIT/BASE,UNIT/MON,UNIT/WORKER,UNIT/HEALTH,UNIT/TIMER,LOCAL,D):
+    for p in (BIN,UNIT/BASE,UNIT/MON,UNIT/WORKER,UNIT/HEALTH,UNIT/TIMER,UNIT/HTTPS_SOCKET,UNIT/HTTPS_SERVICE,UNIT/(WORKER+'.d'),LOCAL,D):
         if p.exists():
             target=dest/p.relative_to('/')
             target.parent.mkdir(parents=True,exist_ok=True)
@@ -1359,6 +1359,7 @@ async def monitor_proxy(route):
             if current in NAMES and scores[current] is None and any(v is not None for v in scores.values()):
                 best=next(k for k in NAMES if scores[k] is not None)
             if best!=current: picker.changed(now)
+            if not any(v is not None for v in scores.values()): best='off'
             route.update(active=best,scores=scores)
             print('Proxy TLS ms:',scores,'preferred:',best,flush=True)
         await asyncio.sleep(60 if mode=='auto' else 5)
@@ -1416,9 +1417,348 @@ def docker_proxy():
     if value: field('Proxy endpoint',value['gateway']+':13128')
     configure_worker('bridge',value)
 
+# Optional HTTPS transport. Only opaque TLS streams for these CONNECT targets.
+HTTPS_HOSTS=('api.telegram.org','gitlab.com','generativelanguage.googleapis.com','openrouter.ai')
+HTTPS_PART=512
+HTTPS_MAX_UPLOAD=2048
+HTTPS_DOWNLOAD=4096
+HTTPS_NAME='tunnel.codebin.pro'
+
+class HttpsSession:
+    def __init__(self,host):
+        import asyncio
+        self.host=host
+        self.connection=asyncio.create_task(connect_public(host,443))
+        self.pending={}
+        self.sent=self.base=0
+        self.buffer=bytearray()
+        self.ready=asyncio.Event()
+        self.lock=asyncio.Lock()
+        self.eof=False
+        self.last=time.monotonic()
+        self.receiver=asyncio.create_task(self.receive())
+
+    async def receive(self):
+        import asyncio
+        try:
+            reader,_=await self.connection
+            while True:
+                while len(self.buffer)>=65536: await asyncio.sleep(.05)
+                data=await reader.read(16384)
+                if not data: break
+                self.buffer.extend(data)
+                self.ready.set()
+        except (OSError,ValueError): pass
+        finally:
+            self.eof=True
+            self.ready.set()
+
+    def close(self):
+        self.receiver.cancel()
+        if self.connection.done() and not self.connection.cancelled():
+            if not self.connection.exception(): self.connection.result()[1].close()
+        else: self.connection.cancel()
+
+    async def exchange(self,action,pos,ack,data):
+        import asyncio
+        self.last=time.monotonic()
+        _,writer=await asyncio.shield(self.connection)
+        if action=='push':
+            async with self.lock:
+                # Only disjoint ranges from a single window can be outstanding.
+                require(data and pos<=self.sent+48*HTTPS_MAX_UPLOAD,'Invalid byte window')
+                if pos>=self.sent and not any(k<=pos<k+len(v) for k,v in self.pending.items()):
+                    require(len(self.pending)<512,'Upload queue full')
+                    self.pending[pos]=data
+                    while self.sent in self.pending:
+                        part=self.pending.pop(self.sent)
+                        writer.write(part)
+                        self.sent+=len(part)
+                    await writer.drain()
+            return b''
+        if action=='put':
+            # A lost HTTP response must never duplicate bytes on the TLS stream.
+            async with self.lock:
+                require(data and pos<=self.sent+32,'Invalid upload window')
+                if pos>=self.sent:
+                    self.pending[pos]=data
+                    while self.sent in self.pending:
+                        writer.write(self.pending.pop(self.sent))
+                        self.sent+=1
+                    await writer.drain()
+            return b''
+        require(action in ('get','read','block') and self.base<=pos and ack<=pos<=self.base+65536,'Invalid offset')
+        if ack>self.base:
+            require(ack<=self.base+len(self.buffer),'Invalid acknowledgement')
+            del self.buffer[:ack-self.base]
+            self.base=ack
+        if pos==self.base+len(self.buffer) and not self.eof:
+            self.ready.clear()
+            try: await asyncio.wait_for(self.ready.wait(),1)
+            except asyncio.TimeoutError: pass
+        start=pos-self.base
+        require(0<=start<=len(self.buffer),'Stale offset')
+        width={'get':HTTPS_PART,'read':16384,'block':HTTPS_DOWNLOAD}[action]
+        chunk=self.buffer[start:start+width]
+        remain=len(self.buffer)-start-len(chunk)
+        return bytes([int(self.eof and not remain),min(7,remain//width)])+chunk
+
+async def https_exit(config):
+    import asyncio,hmac
+    sessions={}
+    async def handle(reader,writer):
+        try:
+            async with asyncio.timeout(15):
+                header=await reader.readuntil(b'\r\n\r\n')
+                lines=header.decode('ascii').split('\r\n')
+                require(lines[0]=='POST /relay HTTP/1.1','Invalid request')
+                fields={k.lower():v.strip() for k,v in (l.split(':',1) for l in lines[1:] if l)}
+                require(hmac.compare_digest(fields['authorization'],'Bearer '+config['token']),'Denied')
+                sid,action,index,offset=fields['x-transfer'].split()
+                require(re.fullmatch('[a-f0-9]{32}',sid),'Invalid session')
+                pos,ack=int(index),int(offset)
+                size=int(fields.get('content-length',0))
+                require(0<=size<=(HTTPS_MAX_UPLOAD if action=='push' else HTTPS_PART) and min(pos,ack)>=0,'Invalid length')
+                data=await reader.readexactly(size)
+                result=b''
+                if action=='close':
+                    stream=sessions.pop(sid,None)
+                    if stream: stream.close()
+                elif action=='open':
+                    require(pos<len(HTTPS_HOSTS),'Unknown host')
+                    if sid not in sessions:
+                        require(len(sessions)<64,'Busy')
+                        sessions[sid]=HttpsSession(HTTPS_HOSTS[pos])
+                    await asyncio.shield(sessions[sid].connection)
+                else:
+                    result=await sessions[sid].exchange(action,pos,ack,data)
+                writer.write(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n'%len(result)+result)
+                await writer.drain()
+        except (KeyError,ValueError,OSError,asyncio.IncompleteReadError,asyncio.LimitOverrunError):
+            writer.write(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+        finally: writer.close()
+    require(not iran and os.environ.get('LISTEN_FDS')=='1','Expected exit socket')
+    server=await asyncio.start_unix_server(handle,sock=socket.socket(fileno=3),limit=8192)
+    async with server:
+        while True:
+            await asyncio.sleep(15)
+            for sid in list(sessions):
+                if time.monotonic()-sessions[sid].last>75: sessions.pop(sid).close()
+
+class UploadWindow:
+    """One controller per TLS stream. Reduce pressure after a slow or retried batch."""
+    def __init__(self):
+        self.width=HTTPS_PART
+        self.workers=8
+        self.limit=HTTPS_MAX_UPLOAD
+        self.clean=0
+        self.probes=0
+        self.retry_count=0
+        self.position=0
+
+    def sample(self,retries,elapsed):
+        self.retry_count+=retries
+        if retries or elapsed>2:
+            if retries>=max(2,self.workers//2):
+                self.width=max(HTTPS_PART,self.width//2)
+                self.limit=self.width
+                self.workers=max(6,self.workers-2)
+            else:
+                self.workers=max(6,self.workers-1)
+            self.clean=0
+        else:
+            self.clean+=1
+            self.probes+=1
+            if self.probes>=8:
+                self.limit=HTTPS_MAX_UPLOAD
+                self.probes=0
+            if self.clean>=2:
+                self.width=min(self.limit,self.width*2)
+                self.workers=min(16,self.workers+2)
+                self.clean=0
+
+class HttpsRelay:
+    def __init__(self,config):
+        import ssl,asyncio
+        self.ctx=ssl.create_default_context(cadata=config['cert'])
+        self.token=config['token']
+        self.slots=asyncio.Semaphore(20)
+        self.idle=[]
+        self.reuse=config.get('reuse',False)
+        self.cooldown=0
+        self.next_start=0
+        self.rate=32
+
+    def release(self,r,w):
+        if self.reuse and time.monotonic()>=self.cooldown and len(self.idle)<16 and not r.at_eof():
+            self.idle.append((r,w))
+            import asyncio
+            asyncio.get_running_loop().call_later(10,self.expire,r,w)
+        else: w.close()
+
+    def expire(self,r,w):
+        if (r,w) in self.idle:
+            self.idle.remove((r,w))
+            w.close()
+
+    async def request(self,sid,action,pos=0,ack=0,data=b'',errors=None):
+        import asyncio
+        tries={'close':1,'block':2}.get(action,5)
+        if action=='push': tries=1 if len(data)>HTTPS_PART else 12
+        for attempt in range(tries):
+            # Limit fresh connections shared by all active uploads.
+            if action=='push':
+                now=time.monotonic()
+                scheduled=max(now,self.next_start)
+                self.next_start=scheduled+1/self.rate
+                await asyncio.sleep(scheduled-now)
+            reused=False
+            try:
+                async with self.slots,asyncio.timeout(1.2 if action=='push' and attempt<3 else 3):
+                    keep=self.reuse and time.monotonic()>=self.cooldown and not attempt
+                    while keep and self.idle:
+                        r,w=self.idle.pop()
+                        if not r.at_eof() and not w.is_closing():
+                            reused=True
+                            break
+                        w.close()
+                    else:
+                        r,w=await asyncio.open_connection(c['REMOTE_IP'],443,ssl=self.ctx,server_hostname=HTTPS_NAME,limit=8192)
+                    try:
+                        if hasattr(socket,'TCP_USER_TIMEOUT'):
+                            w.get_extra_info('socket').setsockopt(socket.IPPROTO_TCP,socket.TCP_USER_TIMEOUT,12000)
+                        connection='keep-alive' if keep else 'close'
+                        header=(f'POST /relay HTTP/1.1\r\nHost: {HTTPS_NAME}\r\nAuthorization: Bearer {self.token}\r\n'
+                                f'X-Transfer: {sid} {action} {pos} {ack}\r\nConnection: {connection}\r\nContent-Length: {len(data)}\r\n\r\n').encode()
+                        w.write(header+data)
+                        await w.drain()
+                        response=await r.readuntil(b'\r\n\r\n')
+                        length=re.search(rb'(?im)^content-length: (\d+)\r$',response)
+                        if not response.startswith(b'HTTP/1.1 200 ') or not length or int(length[1])>HTTPS_DOWNLOAD+2:
+                            raise OSError('HTTPS relay rejected request')
+                        result=await r.readexactly(int(length[1]))
+                        if keep and b'connection: close' not in response.lower():
+                            self.release(r,w)
+                            w=None
+                        return result
+                    finally:
+                        if w: w.close()
+            except (OSError,asyncio.IncompleteReadError,asyncio.LimitOverrunError):
+                if errors is not None: errors.append(1)
+                if reused: self.cooldown=time.monotonic()+60
+                await asyncio.sleep(.08*(attempt+1))
+        raise OSError('HTTPS relay unavailable')
+
+    async def send_part(self,sid,pos,data,errors):
+        try: await self.request(sid,'push',pos,0,data,errors)
+        except OSError:
+            if len(data)<=HTTPS_PART: raise
+            # Retransmit the same byte range in smaller pieces, even if its ACK was lost.
+            mid=len(data)//2
+            await self.send_part(sid,pos,data[:mid],errors)
+            await self.send_part(sid,pos+mid,data[mid:],errors)
+
+    async def upload(self,sid,reader,window):
+        import asyncio
+        from collections import deque
+        pos=window.position
+        pending=deque()
+
+        available=asyncio.Condition()
+        active=0
+        async def transmit(offset,piece):
+            nonlocal active
+            errors=[]
+            async with available:
+                await available.wait_for(lambda:active<window.workers)
+                active+=1
+            try:
+                await self.send_part(sid,offset,piece,errors)
+                return len(errors)
+            finally:
+                async with available:
+                    active-=1
+                    available.notify_all()
+
+        async def finish():
+            tasks,started,length=pending[0]
+            results=await asyncio.gather(*tasks)
+            pending.popleft()
+            window.position+=length
+            window.sample(sum(results),time.monotonic()-started)
+            self.rate=max(16,self.rate-4) if any(results) else min(56,self.rate+2)
+
+        try:
+            while True:
+                width=window.width
+                read=asyncio.create_task(reader.read(window.workers*width))
+                try:
+                    if pending:
+                        done,_=await asyncio.wait([read],timeout=.002)
+                        if not done:
+                            while pending: await finish()
+                    data=await asyncio.wait_for(read,600)
+                finally:
+                    if not read.done(): read.cancel()
+                if not data: break
+                tasks=[asyncio.create_task(transmit(pos+i,data[i:i+width]))
+                       for i in range(0,len(data),width)]
+                pending.append((tasks,time.monotonic(),len(data)))
+                pos+=len(data)
+                # Never read ahead past the exit's bounded reorder buffer.
+                if len(pending)>=3 or len(data)<window.workers*width:
+                    await finish()
+                while pending and all(t.done() for t in pending[0][0]): await finish()
+            while pending: await finish()
+        finally:
+            outstanding=[task for tasks,_,_ in pending for task in tasks]
+            for task in outstanding: task.cancel()
+            await asyncio.gather(*outstanding,return_exceptions=True)
+
+    async def serve(self,host,reader,writer):
+        import asyncio
+        sid=secrets.token_hex(16)
+        async def download():
+            offset=0
+            batch=1
+            width=HTTPS_DOWNLOAD
+            while True:
+                action='block' if width==HTTPS_DOWNLOAD else 'get'
+                replies=await asyncio.gather(*(self.request(sid,action,offset+i*width,offset)
+                                               for i in range(batch)),return_exceptions=True)
+                if any(isinstance(r,Exception) for r in replies):
+                    if width==HTTPS_PART: raise OSError('HTTPS download interrupted')
+                    # Retry from the last acknowledged byte, without replaying TLS data.
+                    width,batch=HTTPS_PART,1
+                    continue
+                for reply in replies:
+                    require(len(reply)>=2,'Missing response')
+                    writer.write(reply[2:])
+                    offset+=len(reply)-2
+                await writer.drain()
+                if replies[-1][0]: return
+                batch=max(1,replies[-1][1])
+        tasks=[]
+        try:
+            await self.request(sid,'open',HTTPS_HOSTS.index(host))
+            writer.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+            await writer.drain()
+            tasks=[asyncio.create_task(self.upload(sid,reader,UploadWindow())),asyncio.create_task(download())]
+            done,_=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+            for task in done: task.result()
+        finally:
+            for task in tasks: task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
+            writer.close()
+            try: await self.request(sid,'close')
+            except OSError: pass
+
+
 async def worker(opt):
     import asyncio
     route={'active':'off'}
+    credential=Path(os.environ.get('CREDENTIALS_DIRECTORY','/nonexistent'))/'https.json'
+    relay=HttpsRelay(json.loads(credential.read_text())) if iran and credential.is_file() else None
     count=0
     async def handle(reader,writer,kind,peer):
         nonlocal count
@@ -1460,7 +1800,17 @@ async def worker(opt):
                 require(opt.get('independent_hooks') or json.loads(text(VIEW) or '{}').get('mode') in ('wg','gre','auto'),'Disabled')
                 remote,upstream=await asyncio.wait_for(asyncio.open_connection('127.0.0.1',opt['hooks']),5)
             else:
+                header=None
+                if kind=='client' and relay and route['active'] not in NAMES:
+                    state=json.loads(text(VIEW) or '{}')
+                    if state.get('proxy_mode')=='auto':
+                        header=await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),15)
+                        host,port,_=proxy_request(header)
+                        if port==443 and host in HTTPS_HOSTS:
+                            await relay.serve(host,reader,writer)
+                            return
                 remote,upstream=await peer_link(13129 if kind=='client' else 19444,route)
+                if header: upstream.write(header)
             tasks=[asyncio.create_task(pump(reader,upstream)),asyncio.create_task(pump(remote,writer))]
             try: await asyncio.gather(*tasks)
             finally:
@@ -1705,6 +2055,66 @@ def proxy_test(speed=False):
                 field('HTTP status',code,32 if code.startswith(('2','3')) else 33 if code.startswith('4') else 31)
                 field('Download',rate+' B/s')
 
+HTTPS_SOCKET='hitunnel-https.socket'
+HTTPS_SERVICE='hitunnel-https.service'
+HTTPS_CREDENTIAL='[Service]\nLoadCredential=https.json:/etc/dualpath/https.json'
+
+def https_enabled():
+    if iran:
+        return text(UNIT/(WORKER+'.d')/'https.conf')==HTTPS_CREDENTIAL
+    return active(HTTPS_SOCKET)
+
+def https_status():
+    section('HTTPS fallback')
+    flag('Credentials',(D/'https.json').is_file())
+    flag('Enabled',https_enabled())
+    if iran:
+        field('Proxy mode',proxy_mode())
+        field('Last primary check',proxy_sample())
+        field('Adaptive upload',f'{HTTPS_PART}-{HTTPS_MAX_UPLOAD} bytes')
+        field('Download',f'{HTTPS_DOWNLOAD} bytes with {HTTPS_PART} byte retry')
+        field('Activation','Auto mode when both TLS probes fail')
+    else:
+        flag('Exit process',active(HTTPS_SERVICE))
+    for host in HTTPS_HOSTS: field('CONNECT 443',host)
+
+def https_switch(enable):
+    if enable:
+        require((D/'https.json').is_file(),'Provision HTTPS credentials first')
+        cfg=json.loads(text(D/'https.json'))
+        require(re.fullmatch('[0-9a-f]{64}',cfg.get('token','')),'Invalid relay token')
+    if not iran:
+        require((UNIT/HTTPS_SOCKET).exists() and (UNIT/HTTPS_SERVICE).exists(),'Provision exit units first')
+        if enable: service('enable','--now',HTTPS_SOCKET)
+        else:
+            service('disable','--now',HTTPS_SOCKET)
+            if active(HTTPS_SERVICE): service('stop',HTTPS_SERVICE)
+        return
+    if enable:
+        require(options().get('proxy') and proxy_mode()=='auto','Enable the proxy and select auto first')
+        HttpsRelay(cfg)
+    path=UNIT/(WORKER+'.d')/'https.conf'
+    require(not path.exists() or https_enabled(),'Unrecognized worker override')
+    if enable==https_enabled(): return
+    path.parent.mkdir(mode=0o755,exist_ok=True)
+    running=active(WORKER)
+    def apply(on):
+        if on: put(path,HTTPS_CREDENTIAL,0o644)
+        else: path.unlink(missing_ok=True)
+        service('daemon-reload')
+        if running: service('restart',WORKER)
+    try: apply(enable)
+    except BaseException:
+        apply(not enable)
+        raise
+
+def https_command():
+    cmd=sys.argv[2:] or ['status']
+    require(len(cmd)==1 and cmd[0] in ('status','enable','disable'),'Use https status|enable|disable')
+    if cmd[0]!='status': https_switch(cmd[0]=='enable')
+    https_status()
+
+
 def proxy_menu():
     items=[('Enable / change allowed users',enable_proxy),('Disable proxy',disable_proxy),('Status',tools_status)]
     if iran:
@@ -1715,6 +2125,8 @@ def proxy_menu():
         for label,name in [('APT','apt'),('GitLab Runner','gitlab-runner.service'),('Docker','docker.service'),('Telegram bot / custom service','')]:
             def change(on,n=name): integrate(n or ask('Systemd unit (example: bot.service): ').strip(),on,ask('Direct domains, comma separated (blank for none): ').strip() if on else '')
             items.append((label,[('Enable',lambda fn=change:fn(True)),('Disable',lambda fn=change:fn(False))]))
+    items.append(('HTTPS fallback',[('Status',https_status),('Enable',lambda:https_switch(True)),
+                                    ('Disable',lambda:https_switch(False))]))
     page('Proxy',items)
 
 def disable_proxy():
@@ -1931,6 +2343,25 @@ def ensure_command():
 def live_upgrade():
     import hashlib
     current=hashlib.sha256(BIN.read_bytes()).hexdigest()
+    if current in ('1d0a514b8ec7a6df73b21e6c781f5eef6b0d94867203fe5cc8c5244b7d8c7990',
+                    '3e5190b2e4e0b7658cceea4b011de22e8d86fc200012b88e51c564a9ef2352e9'):
+        verify()
+        saved=backup()
+        ensure_command()
+        unit=WORKER if iran else HTTPS_SERVICE
+        restart=active(unit) and (D/'https.json').is_file()
+        try:
+            put(BIN,Path(__file__).read_text(),0o755)
+            if restart:
+                service('restart',unit)
+                time.sleep(1)
+                require(active(unit),'Relay failed to start')
+        except BaseException:
+            put(BIN,(saved/BIN.relative_to('/')).read_text(),0o755)
+            if restart: service('restart',unit)
+            raise
+        notice('HiTunnel '+VERSION+' installed. Tunnel interfaces preserved.','OK')
+        return
     ui_only=current=='1c6969db10420c7aa3911df6c1362dd75b75bc27536364a16f8411d45c0f9714'
     if ui_only or current in (
         'c3f75102f06d2f284a29216fc6ad0ad922021cbfa5ea4fcb8307c527bcc37a83',
@@ -2003,13 +2434,19 @@ def main():
                 ('Diagnostics','status test check audit traffic services'),
                 ('Quality','history [1|24|168]'),
                 ('Forwarding','ports clients client-port mode wg|gre|auto|off'),
-                ('Proxy','proxy proxy-test proxy-mode auto|wg|gre|off'),
+                ('Proxy','proxy proxy-test https proxy-mode auto|wg|gre|off'),
                 ('Webhooks','hooks hooks-managed origin|edge|disable'),
                 ('Maintenance','tools backup backups update')]:
                 field(name,commands)
             return
-        print('history [1|24|168] | traffic | services | backups | setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | client-port | tools | proxy | proxy-mode auto|wg|gre|off | proxy-test | hooks | hooks-managed origin|edge|disable | audit | mode wg|gre|auto|off | enable | disable | backup')
+        print('history [1|24|168] | traffic | services | backups | setup | update | install | code | finish | start | restart | stop | status | test | check | menu | ports | clients | client-port | tools | proxy | proxy-mode auto|wg|gre|off | proxy-test | https status|enable|disable | hooks | hooks-managed origin|edge|disable | audit | mode wg|gre|auto|off | enable | disable | backup')
         return
+    if cmd=='_https-exit':
+        require(os.geteuid()!=0,'Unprivileged exit required')
+        import asyncio
+        opt=json.loads((Path(os.environ['CREDENTIALS_DIRECTORY'])/'https.json').read_text())
+        context(opt['config'])
+        return asyncio.run(https_exit(opt))
     if cmd=='_serve':
         require(os.geteuid()!=0,'Worker requires an unprivileged user')
         import asyncio
@@ -2037,7 +2474,7 @@ def main():
     if cmd=='setup': return launch()
     if cmd=='install': return install()
     context(json.loads((D/'config').read_text()))
-    ops={'history':lambda:history(int(sys.argv[2]) if len(sys.argv)>2 else 24),'traffic':traffic,'services':connected,'backups':recovery,'proxy-mode':lambda:set_proxy_mode(sys.argv[2] if len(sys.argv)==3 else ''),'tools':tools_menu,'proxy':proxy_menu,'proxy-test':proxy_test,'hooks':hooks,'hooks-managed':dedicated_hooks,'audit':audit,'_health':health,'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
+    ops={'https':https_command,'history':lambda:history(int(sys.argv[2]) if len(sys.argv)>2 else 24),'traffic':traffic,'services':connected,'backups':recovery,'proxy-mode':lambda:set_proxy_mode(sys.argv[2] if len(sys.argv)==3 else ''),'tools':tools_menu,'proxy':proxy_menu,'proxy-test':proxy_test,'hooks':hooks,'hooks-managed':dedicated_hooks,'audit':audit,'_health':health,'update':update,'up':setup,'down':down,'monitor':monitor,'menu':menu,'status':status,'code':token,'finish':finish,'start':start,'stop':stop,'restart':lambda:start(True),'check':lambda:print(verify()),'ports':edit,'clients':change_clients,'client-port':lambda:change_clients(True),'test':diagnose,'enable':lambda:boot(True),'disable':lambda:boot(False),'backup':backup,'mode':lambda:mode(sys.argv[2] if len(sys.argv)==3 else '')}
     require(cmd in ops,'See hitunnel help')
     ops[cmd]()
 
