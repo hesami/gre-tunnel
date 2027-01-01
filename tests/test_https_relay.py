@@ -184,3 +184,82 @@ async def test_worker_fallback():
                 await asyncio.gather(task,return_exceptions=True)
 
 asyncio.run(test_worker_fallback())
+
+async def test_download_recovery():
+    width=d.HTTPS_DOWNLOAD
+    body=bytes(i%251 for i in range(19*width+57))
+    for missing in (0,width,5*width,19*width,None):
+        relay=object.__new__(d.HttpsRelay)
+        received=bytearray()
+        writer=AsyncMock()
+        writer.write=received.extend
+        calls=[]
+        async def receive(sid,action,pos,ack):
+            assert ack<=len(received) and ack<=pos<=len(body)
+            calls.append((action,pos))
+            if action=='block' and pos==missing: raise OSError()
+            if pos==width: await asyncio.sleep(.01)
+            n=width if action=='block' else d.HTTPS_PART
+            data=body[pos:pos+n]
+            left=len(body)-pos-len(data)
+            return bytes([int(not left),min(7,left//n)])+data
+        relay.request=receive
+        await asyncio.wait_for(relay.download('sid',writer),2)
+        assert received==body
+        assert len(set(calls))==len(calls)
+        if missing==width: assert calls.count(('get',width))==1
+
+asyncio.run(test_download_recovery())
+
+async def test_download_cancel():
+    relay=object.__new__(d.HttpsRelay)
+    writer=AsyncMock()
+    writer.write=lambda data: None
+    active=set()
+    ready=asyncio.Event()
+    async def receive(sid,action,pos,ack):
+        if not pos: return bytes([0,7])+bytes(d.HTTPS_DOWNLOAD)
+        active.add(pos)
+        if len(active)==7: ready.set()
+        try: await asyncio.Event().wait()
+        finally: active.remove(pos)
+    relay.request=receive
+    task=asyncio.create_task(relay.download('sid',writer))
+    await asyncio.wait_for(ready.wait(),2)
+    task.cancel()
+    await asyncio.gather(task,return_exceptions=True)
+    assert task.cancelled() and not active
+
+asyncio.run(test_download_cancel())
+
+def test_cdn():
+    token='a'*64
+    sender=d.RelayEnvelope(token)
+    receiver=d.RelayEnvelope(token)
+    meta='b'*32+' push 0 0'
+    data=bytes(range(256))*8
+    header,packet=sender.pack(meta,data)
+    assert token.encode() not in packet and meta.encode() not in packet
+    assert receiver.unpack(packet)==(header,meta,data)
+    other,second=sender.pack(meta,data)
+    for bad in (packet,second[:-1]+bytes([second[-1]^1]),second[:20]):
+        try: receiver.unpack(bad)
+        except ValueError: pass
+        else: raise AssertionError('Accepted replay or forgery')
+    with patch.object(d.time,'time',return_value=d.time.time()+35):
+        try: receiver.unpack(second)
+        except ValueError: pass
+        else: raise AssertionError('Accepted stale request')
+    reply=receiver.reply(header,data)
+    assert sender.verify(header,reply)==data
+    for key,body in [(other,reply),(header,reply[:-1])]:
+        try: sender.verify(key,body)
+        except OSError: pass
+        else: raise AssertionError('Accepted invalid response')
+    routes=d.RelayRoutes(['1.1.1.1'])
+    routes.sample(None,0,0,True)
+    assert routes.choose(None)=='1.1.1.1'
+    routes.sample('1.1.1.1',0,0,True)
+    assert routes.choose('1.1.1.1') is None
+
+test_cdn()

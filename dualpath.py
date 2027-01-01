@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
-VERSION='3.4.1'
+VERSION='3.5.0'
 D=Path('/etc/dualpath')
 OLD=Path('/etc/gre-manager')
 RUN=Path('/run/dualpath')
@@ -1521,23 +1521,102 @@ class HttpsSession:
         remain=len(self.buffer)-start-len(chunk)
         return bytes([int(self.eof and not remain),min(7,remain//width)])+chunk
 
+class RelayEnvelope:
+    """Authenticated CDN frames. The direct bearer never crosses the CDN."""
+    def __init__(self,token):
+        import hmac
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        require(len(token)>=32,'Strong relay token required')
+        def key(label):
+            return hmac.digest(token.encode(),b'HiTunnel CDN v1/'+label,'sha256')
+        self.tx=AESGCM(key(b'request'))
+        self.rx=AESGCM(key(b'response'))
+        self.mac=key(b'mac')
+        self.seen={}
+
+    def pack(self,meta,data):
+        import hmac
+        header=int(time.time()).to_bytes(8,'big')+secrets.token_bytes(12)
+        body=header+self.tx.encrypt(header[8:],meta.encode()+b'\n'+data,header)
+        return header,body+hmac.digest(self.mac,body,'sha256')
+
+    def unpack(self,packet):
+        import hmac
+        from cryptography.exceptions import InvalidTag
+        body,tag=packet[:-32],packet[-32:]
+        require(len(body)>=36 and hmac.compare_digest(tag,hmac.digest(self.mac,body,'sha256')),'Denied')
+        header=body[:20]
+        now=int(time.time())
+        require(abs(now-int.from_bytes(header[:8],'big'))<=30,'Expired')
+        while self.seen and self.seen[next(iter(self.seen))]<now:
+            self.seen.pop(next(iter(self.seen)))
+        require(header not in self.seen and len(self.seen)<16384,'Replay or full')
+        try: plain=self.tx.decrypt(header[8:],body[20:],header)
+        except InvalidTag: raise ValueError('Denied') from None
+        self.seen[header]=now+61
+        meta,data=plain.split(b'\n',1)
+        return header,meta.decode('ascii'),data
+
+    def reply(self,header,data):
+        nonce=secrets.token_bytes(12)
+        return nonce+self.rx.encrypt(nonce,data,header)
+
+    def verify(self,header,data):
+        from cryptography.exceptions import InvalidTag
+        try: return self.rx.decrypt(data[:12],data[12:],header)
+        except (InvalidTag,ValueError): raise OSError('Invalid relay response') from None
+
+
+class RelayRoutes:
+    """Cost in seconds per 4 KiB, including failures. Periodically sample alternatives."""
+    def __init__(self,edges):
+        import ipaddress
+        require(1<=len(edges)<=4 and all(ipaddress.IPv4Address(ip).is_global for ip in edges),'Invalid edges')
+        self.cost={ip:.35 for ip in [None,*edges]}
+        self.blocked={}
+        self.count=0
+
+    def choose(self,previous):
+        now=time.monotonic()
+        options=[ip for ip in self.cost if self.blocked.get(ip,0)<=now]
+        if not options: options=list(self.cost)
+        if len(options)>1 and previous in options: options.remove(previous)
+        self.count+=1
+        if self.count%20==0: return options[(self.count//20)%len(options)]
+        return min(options,key=self.cost.get)
+
+    def sample(self,ip,elapsed,size,failed=False):
+        if failed:
+            self.blocked[ip]=time.monotonic()+8
+            self.cost[ip]=min(3,self.cost[ip]+.5)
+        else:
+            self.cost[ip]=.8*self.cost[ip]+.2*elapsed*4096/max(2048,size)
+
+
 async def https_exit(config):
     import asyncio,hmac
+    envelope=RelayEnvelope(config["token"]) if config.get("sealed_exit") else None
     sessions={}
     async def handle(reader,writer):
         try:
             async with asyncio.timeout(15):
                 header=await reader.readuntil(b'\r\n\r\n')
                 lines=header.decode('ascii').split('\r\n')
-                require(lines[0]=='POST /relay HTTP/1.1','Invalid request')
+                sealed=lines[0]=='POST /sealed HTTP/1.1' and envelope is not None
+                require(sealed or lines[0]=='POST /relay HTTP/1.1','Invalid request')
                 fields={k.lower():v.strip() for k,v in (l.split(':',1) for l in lines[1:] if l)}
-                require(hmac.compare_digest(fields['authorization'],'Bearer '+config['token']),'Denied')
-                sid,action,index,offset=fields['x-transfer'].split()
+                size=int(fields.get('content-length',0))
+                require(0<=size<=HTTPS_MAX_UPLOAD+256,'Invalid packet')
+                if sealed:
+                    request_id,meta,data=envelope.unpack(await reader.readexactly(size))
+                else:
+                    require(hmac.compare_digest(fields['authorization'],'Bearer '+config['token']),'Denied')
+                    meta=fields['x-transfer']
+                    data=await reader.readexactly(size)
+                sid,action,index,offset=meta.split()
                 require(re.fullmatch('[a-f0-9]{32}',sid),'Invalid session')
                 pos,ack=int(index),int(offset)
-                size=int(fields.get('content-length',0))
-                require(0<=size<=(HTTPS_MAX_UPLOAD if action=='push' else HTTPS_PART) and min(pos,ack)>=0,'Invalid length')
-                data=await reader.readexactly(size)
+                require(len(data)<=(HTTPS_MAX_UPLOAD if action=='push' else HTTPS_PART) and min(pos,ack)>=0,'Invalid length')
                 result=b''
                 if action=='close':
                     stream=sessions.pop(sid,None)
@@ -1550,6 +1629,7 @@ async def https_exit(config):
                     await asyncio.shield(sessions[sid].connection)
                 else:
                     result=await sessions[sid].exchange(action,pos,ack,data)
+                if sealed: result=envelope.reply(request_id,result)
                 writer.write(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n'%len(result)+result)
                 await writer.drain()
         except (KeyError,ValueError,OSError,asyncio.IncompleteReadError,asyncio.LimitOverrunError):
@@ -1600,6 +1680,13 @@ class HttpsRelay:
         import ssl,asyncio
         self.ctx=ssl.create_default_context(cadata=config['cert'])
         self.token=config['token']
+        self.routes=None
+        if config.get('cdn_edges'):
+            self.cdn=config['cdn_host']
+            require(re.fullmatch(r'[a-zA-Z0-9.-]+',self.cdn),'Invalid CDN host')
+            self.envelope=RelayEnvelope(self.token)
+            self.edge_ctx=ssl.create_default_context()
+            self.routes=RelayRoutes(config['cdn_edges'])
         self.slots=asyncio.Semaphore(20)
         self.idle=[]
         self.reuse=config.get('reuse',False)
@@ -1623,6 +1710,7 @@ class HttpsRelay:
         import asyncio
         tries={'close':1,'block':2}.get(action,5)
         if action=='push': tries=1 if len(data)>HTTPS_PART else 12
+        previous=False
         for attempt in range(tries):
             # Limit fresh connections shared by all active uploads.
             if action=='push':
@@ -1633,7 +1721,11 @@ class HttpsRelay:
             reused=False
             try:
                 async with self.slots,asyncio.timeout(1.35 if action=='push' and attempt<2 else 3):
-                    keep=self.reuse and time.monotonic()>=self.cooldown and not attempt
+                    edge=self.routes.choose(previous) if self.routes else None
+                    previous=edge
+                    started=time.monotonic()
+                    host=self.cdn if edge else HTTPS_NAME
+                    keep=not edge and self.reuse and time.monotonic()>=self.cooldown and not attempt
                     while keep and self.idle:
                         r,w=self.idle.pop()
                         if not r.at_eof() and not w.is_closing():
@@ -1641,20 +1733,32 @@ class HttpsRelay:
                             break
                         w.close()
                     else:
-                        r,w=await asyncio.open_connection(c['REMOTE_IP'],443,ssl=self.ctx,server_hostname=HTTPS_NAME,limit=8192)
+                        r,w=await asyncio.open_connection(edge or c['REMOTE_IP'],443,ssl=self.edge_ctx if edge else self.ctx,server_hostname=host,limit=8192)
                     try:
                         if hasattr(socket,'TCP_USER_TIMEOUT'):
                             w.get_extra_info('socket').setsockopt(socket.IPPROTO_TCP,socket.TCP_USER_TIMEOUT,12000)
                         connection='keep-alive' if keep else 'close'
-                        header=(f'POST /relay HTTP/1.1\r\nHost: {HTTPS_NAME}\r\nAuthorization: Bearer {self.token}\r\n'
-                                f'X-Transfer: {sid} {action} {pos} {ack}\r\nConnection: {connection}\r\nContent-Length: {len(data)}\r\n\r\n').encode()
-                        w.write(header+data)
+                        meta=f'{sid} {action} {pos} {ack}'
+                        if edge:
+                            request_id,payload=self.envelope.pack(meta,data)
+                            route='sealed'
+                            extra='Content-Type: application/octet-stream\r\nCache-Control: no-store\r\n'
+                        else:
+                            payload=data
+                            route='relay'
+                            extra=f'Authorization: Bearer {self.token}\r\nX-Transfer: {meta}\r\n'
+                        header=(f'POST /{route} HTTP/1.1\r\nHost: {host}\r\n{extra}'
+                                f'Connection: {connection}\r\nContent-Length: {len(payload)}\r\n\r\n').encode()
+                        w.write(header+payload)
                         await w.drain()
                         response=await r.readuntil(b'\r\n\r\n')
                         length=re.search(rb'(?im)^content-length: (\d+)\r$',response)
-                        if not response.startswith(b'HTTP/1.1 200 ') or not length or int(length[1])>HTTPS_DOWNLOAD+2:
+                        if not response.startswith(b'HTTP/1.1 200 ') or not length or int(length[1])>HTTPS_DOWNLOAD+2+(28 if edge else 0):
                             raise OSError('HTTPS relay rejected request')
                         result=await r.readexactly(int(length[1]))
+                        if edge: result=self.envelope.verify(request_id,result)
+                        if self.routes and (data or len(result)>2 or action=='open'):
+                            self.routes.sample(edge,time.monotonic()-started,len(data)+len(result))
                         if keep and b'connection: close' not in response.lower():
                             self.release(r,w)
                             w=None
@@ -1662,6 +1766,7 @@ class HttpsRelay:
                     finally:
                         if w: w.close()
             except (OSError,asyncio.IncompleteReadError,asyncio.LimitOverrunError):
+                if self.routes: self.routes.sample(edge,0,0,True)
                 if errors is not None: errors.append(1)
                 if reused: self.cooldown=time.monotonic()+60
                 await asyncio.sleep(.08*(attempt+1))
@@ -1729,43 +1834,59 @@ class HttpsRelay:
             for task in outstanding: task.cancel()
             await asyncio.gather(*outstanding,return_exceptions=True)
 
-    async def serve(self,host,reader,writer):
+    async def download(self,sid,writer):
         import asyncio
-        sid=secrets.token_hex(16)
-        async def download():
-            offset=0
-            batch=1
-            width=HTTPS_DOWNLOAD
-            clean=0
+        from collections import deque
+        # The exit advertises complete blocks beyond each reply. Only speculate
+        # inside that range, and acknowledge bytes in stream order.
+        pending=deque()
+        offset=available=0
+        try:
             while True:
-                action='block' if width==HTTPS_DOWNLOAD else 'get'
-                replies=await asyncio.gather(*(self.request(sid,action,offset+i*width,offset)
-                                               for i in range(batch)),return_exceptions=True)
-                for reply in replies:
-                    if isinstance(reply,BaseException):
-                        if width==HTTPS_PART: raise OSError('HTTPS download interrupted')
-                        # Keep the contiguous prefix. Only the gap needs a smaller read.
-                        width,batch,clean=HTTPS_PART,1,0
-                        break
-                    require(len(reply)>=2,'Missing response')
+                while len(pending)<10:
+                    pos=offset+len(pending)*HTTPS_DOWNLOAD
+                    if pending and pos+HTTPS_DOWNLOAD>available: break
+                    pending.append(asyncio.create_task(self.request(sid,'block',pos,offset)))
+                try:
+                    reply=await pending.popleft()
+                except OSError:
+                    # Preserve later blocks while repairing just the missing range.
+                    size=HTTPS_DOWNLOAD if available>=offset+HTTPS_DOWNLOAD else HTTPS_PART
+                    parts=await asyncio.gather(*(self.request(sid,'get',offset+i,offset)
+                                                 for i in range(0,size,HTTPS_PART)),return_exceptions=True)
+                    for part in parts:
+                        if isinstance(part,BaseException): raise part
+                        require(2<=len(part)<=HTTPS_PART+2,'Invalid repair')
+                        if size>HTTPS_PART: require(len(part)==HTTPS_PART+2,'Short repair')
+                        writer.write(part[2:])
+                        offset+=len(part)-2
+                        available=max(available,offset+min(7,part[1])*HTTPS_PART)
+                        if part[0]:
+                            await writer.drain()
+                            return
+                else:
+                    require(2<=len(reply)<=HTTPS_DOWNLOAD+2,'Invalid response')
+                    if pending: require(len(reply)==HTTPS_DOWNLOAD+2,'Short block')
                     writer.write(reply[2:])
                     offset+=len(reply)-2
+                    available=max(available,offset+min(7,reply[1])*HTTPS_DOWNLOAD)
                     if reply[0]:
                         await writer.drain()
                         return
-                else:
-                    batch=max(1,replies[-1][1])
-                    if width==HTTPS_PART and len(replies[-1])>2:
-                        clean+=1
-                        if clean>=3:
-                            width,batch=HTTPS_DOWNLOAD,1
                 await writer.drain()
+        finally:
+            for task in pending: task.cancel()
+            await asyncio.gather(*pending,return_exceptions=True)
+
+    async def serve(self,host,reader,writer):
+        import asyncio
+        sid=secrets.token_hex(16)
         tasks=[]
         try:
             await self.request(sid,'open',HTTPS_HOSTS.index(host))
             writer.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
             await writer.drain()
-            tasks=[asyncio.create_task(self.upload(sid,reader,UploadWindow())),asyncio.create_task(download())]
+            tasks=[asyncio.create_task(self.upload(sid,reader,UploadWindow())),asyncio.create_task(self.download(sid,writer))]
             done,_=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
             for task in done: task.result()
         finally:
